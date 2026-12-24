@@ -222,15 +222,15 @@ int z80dma_device::z80daisy_irq_state()
 {
 	int state = 0;
 
-	if (m_ip)
+	if (m_ius)
+	{
+		// interrupt under service, this also holds off our own pending interrupt
+		state = Z80_DAISY_IEO;
+	}
+	else if (m_ip)
 	{
 		// interrupt pending
 		state = Z80_DAISY_INT;
-	}
-	else if (m_ius)
-	{
-		// interrupt under service
-		state = Z80_DAISY_IEO;
 	}
 	LOGINT("Z80DMA Interrupt State: %u\n", state);
 
@@ -334,7 +334,7 @@ int z80dma_device::is_ready()
  ****************************************************************************/
 void z80dma_device::interrupt_check()
 {
-	m_out_int_cb(m_ip ? ASSERT_LINE : CLEAR_LINE);
+	m_out_int_cb((m_ip && !m_ius) ? ASSERT_LINE : CLEAR_LINE);
 	m_out_ieo_cb(m_ip ? 0 : m_iei);
 }
 
@@ -343,9 +343,9 @@ void z80dma_device::interrupt_check()
  ****************************************************************************/
 void z80dma_device::trigger_interrupt(int level)
 {
-	if (!m_ius && INTERRUPT_ENABLE)
+	if (INTERRUPT_ENABLE)
 	{
-		// set interrupt pending flag
+		// set interrupt pending flag, it is held until any interrupt under service is done
 		m_ip = 1;
 
 		// set interrupt vector
