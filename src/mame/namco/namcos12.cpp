@@ -16,7 +16,6 @@
     - not all games work due to either banking, dma or protection issues.
     - graphics are glitchy in some games.
     - sws2001 crashes at random times in-game, and always after the opening video. You can spam insert coin and start to get in-game.
-    - sws2000 also crashes after opening video
     - toukon3 has garbage graphics
     - kartduel has unemulated link support
 
@@ -1216,6 +1215,16 @@ public:
 		c352.add_route(1, "speaker", 1.00, 1);
 		//c352.add_route(2, "speaker", 1.00); // Second DAC not present.
 		//c352.add_route(3, "speaker", 1.00);
+	}
+
+	void sws2000(machine_config &config) ATTR_COLD
+	{
+		coh700b(config);
+
+		// In 640x480 mode the draw done callback waits for the next field, then starts drawing again.
+		// If drawing completes too quickly then the callback runs back to back and starves the main program.
+		// This is roughly the time taken by the GPU to clear one 640x240 field.
+		m_maincpu->subdevice<psxdma_device>("dma")->set_linked_list_end_ticks(20000);
 	}
 
 	void aplarail(machine_config &config) ATTR_COLD
@@ -3728,7 +3737,7 @@ GAME( 1999, questff,    0,        questff,  questff,  namcos12_cdxa_state,    em
 GAME( 1999, pacappsp,   0,        coh700b,  pacapp2,  namcos12_state,         empty_init, ROT0, "Produce / Namco", "Paca Paca Passion Special (Japan, PSP1/VER.A)", 0 ) /* KC052 */
 GAME( 1999, aquarush,   0,        coh700,   lbgrande, namcos12_state,         empty_init, ROT0, "Namco",           "Aqua Rush (Japan, AQ1/VER.A1)", 0 ) /* KC053 */
 GAME( 1999, golgo13,    0,        golgo13,  golgo13,  golgo13_state,          empty_init, ROT0, "Eighting / Raizing / Namco", "Golgo 13 (Japan, GLG1/VER.A)", 0 ) /* KC054 */
-GAME( 2000, sws2000,    0,        coh700b,  namcos12, namcos12_state,         empty_init, ROT0, "Namco",           "Super World Stadium 2000 (Japan, SS01/VER.A)", MACHINE_NOT_WORKING ) /* KC055 */
+GAME( 2000, sws2000,    0,        sws2000,  namcos12, namcos12_state,         empty_init, ROT0, "Namco",           "Super World Stadium 2000 (Japan, SS01/VER.A)", 0 ) /* KC055 */
 // truckk can't be a Japanese set despite the game title still being in Japanese.  The option for in-game Japanese text is disabled in this set, and it has a Parental Advisory screen usually associated with US releases
 // TKK1 is probably the Japanese release, although a TKK1 CD contains identical data to a TKK2 CD, so any difference is in the ROM data rather than the CD
 GAME( 2000, truckk,     0,        truckk,   truckk,   truckk_state,           empty_init, ROT0, "Metro / Namco",   "Truck Kyosokyoku (US?, TKK2/VER.A)", MACHINE_IMPERFECT_SOUND ) /* KC056 */
