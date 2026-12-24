@@ -4,16 +4,15 @@
 
 Another World (c) 1989 Sunwise
 
+Tarot fortune telling machine: the player enters birth date and name, picks a subject and gets
+a printed reading.
+
 TODO:
-- Identify irq sources ($24 timer, $26 VBLANK?, $20 or $22 quadrature encoder);
-- Z80DMA never sends a ready signal, workaround by forcing is_ready fn to 1;
-- Verify data ROM bank;
-- Complete inputs: cabinet shows 3 buttons and a trackball;
-- Sound i/f not fully understood:
-  \- no irq from CTC, hooking up YM irq in daisy chain will fail device validation;
-  \- sound ROMs mainly decodes as regular 8-bit DAC, mono, 8000 Hz.
-  \- Denote they ends abruptly towards the end (bad ROMs?).
-  \- is output connected to CTC ZC0 / ZC1 as DAC1BIT?
+- Verify text layer colours, they don't come from the palette RAM;
+- Printer (data on PPI1 port B, strobe on port C bit 5), only the sheet sensor is simulated;
+- Trackball clocks, BU and BD in Test Mode may be the CTC inputs;
+- Verify screen timings, YM3812 clock and the DAC type;
+- Coin lockouts and lamps on ports $50 and $60.
 
 ===================================================================================================
 
@@ -53,8 +52,10 @@ video output
 #include "machine/gen_latch.h"
 #include "machine/i8255.h"
 #include "machine/msm6242.h"
+#include "machine/timer.h"
 #include "machine/z80ctc.h"
 #include "machine/z80dma.h"
+#include "sound/dac.h"
 #include "sound/ymopl.h"
 
 #include "emupal.h"
@@ -67,8 +68,7 @@ video output
 #define LOG_PORTS     (1U << 1)
 #define LOG_DMA       (1U << 2)
 
-//#define VERBOSE (LOG_GENERAL | LOG_PORTS | LOG_DMA)
-#define VERBOSE (LOG_GENERAL | LOG_PORTS)
+#define VERBOSE (0)
 
 #include "logmacro.h"
 
@@ -86,17 +86,22 @@ public:
 		, m_maincpu(*this, "maincpu")
 		, m_audiocpu(*this, "audiocpu")
 		, m_dma(*this, "dma")
+		, m_ctc(*this, "ctc0")
 		, m_soundlatch(*this, "soundlatch%u", 0U)
 		, m_palette(*this, "palette")
 		, m_gfxdecode(*this, "gfxdecode")
 		, m_video_view(*this, "video_view")
 		, m_databank(*this, "databank")
-		, m_audiobank(*this, "audiobank")
-		, m_videoram(*this, "videoram")
+		, m_audiobank(*this, "audiobank%u", 0U)
+		, m_videoram(*this, "videoram%u", 0U)
+		, m_trackball(*this, "TRACK%u", 0U)
 	{
 	}
 
 	void anoworld(machine_config &config) ATTR_COLD;
+
+	template <unsigned Axis> ioport_value trackball_dir_r() { return BIT(m_track_dir, Axis); }
+	int paper_r() { return machine().time() < m_paper_time; }
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
@@ -107,15 +112,22 @@ private:
 	required_device<z80_device> m_maincpu;
 	required_device<z80_device> m_audiocpu;
 	required_device<z80dma_device> m_dma;
+	required_device<z80ctc_device> m_ctc;
 	required_device_array<generic_latch_8_device, 2> m_soundlatch;
 	required_device<palette_device> m_palette;
 	required_device<gfxdecode_device> m_gfxdecode;
 
 	memory_view m_video_view;
 	required_memory_bank m_databank;
-	required_memory_bank m_audiobank;
-	required_shared_ptr<uint8_t> m_videoram;
+	required_memory_bank_array<2> m_audiobank;
+	required_shared_ptr_array<uint8_t, 2> m_videoram;
+	required_ioport_array<2> m_trackball;
 	std::unique_ptr<uint8_t[]> m_paletteram;
+	tilemap_t *m_tilemap[2]{};
+	u8 m_palette_bank = 0;
+	u8 m_track_pos[2]{};
+	u8 m_track_dir = 0;
+	attotime m_paper_time;
 
 	void main_program_map(address_map &map) ATTR_COLD;
 	void audio_program_map(address_map &map) ATTR_COLD;
@@ -130,60 +142,109 @@ private:
 	u8 dma_io_r(offs_t offset);
 	void dma_io_w(offs_t offset, u8 data);
 
+	template <unsigned Layer> void videoram_w(offs_t offset, u8 data);
+	u8 paletteram_r(offs_t offset);
+	void paletteram_w(offs_t offset, u8 data);
+
+	TILE_GET_INFO_MEMBER(get_bg_tile_info);
+	TILE_GET_INFO_MEMBER(get_fg_tile_info);
+
+	TIMER_DEVICE_CALLBACK_MEMBER(trackball_tick);
+
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 };
 
+/*
+ * Both layers are 32x32 with four bytes per cell:
+ *
+ * background: 0 = tile bits 0-7, 1 = tile bits 8-13, 2 = palette (bits 0-3) and 180 degrees rotation (bit 7)
+ * foreground: 0 = tile bits 0-7, 1 = tile bits 8-11 and colour (bits 5-7)
+ */
+
+TILE_GET_INFO_MEMBER(anoworld_state::get_bg_tile_info)
+{
+	const u8 *const cell = &m_videoram[0][tile_index << 2];
+
+	tileinfo.set(1,
+			cell[0] | ((cell[1] & 0x3f) << 8),
+			(cell[2] & 0x0f) | (m_palette_bank << 4),
+			BIT(cell[2], 7) ? TILE_FLIPYX(3) : 0);
+}
+
+TILE_GET_INFO_MEMBER(anoworld_state::get_fg_tile_info)
+{
+	const u8 *const cell = &m_videoram[1][tile_index << 2];
+
+	tileinfo.set(0, cell[0] | ((cell[1] & 0x0f) << 8), cell[1] >> 5, 0);
+}
+
 void anoworld_state::video_start()
 {
-	// TODO: conversion to tilemap
+	m_tilemap[0] = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(anoworld_state::get_bg_tile_info)), TILEMAP_SCAN_ROWS, 8, 8, 32, 32);
+	m_tilemap[1] = &machine().tilemap().create(*m_gfxdecode, tilemap_get_info_delegate(*this, FUNC(anoworld_state::get_fg_tile_info)), TILEMAP_SCAN_ROWS, 8, 8, 32, 32);
+	m_tilemap[1]->set_transparent_pen(0);
+
+	// the text layer doesn't use the palette RAM, bit order is assumed to match it
+	for (int i = 0; i < 8; i++)
+	{
+		m_palette->set_pen_color(0x400 + i * 2, rgb_t::black());
+		m_palette->set_pen_color(0x401 + i * 2, pal1bit(BIT(i, 0)), pal1bit(BIT(i, 1)), pal1bit(BIT(i, 2)));
+	}
+}
+
+template <unsigned Layer>
+void anoworld_state::videoram_w(offs_t offset, u8 data)
+{
+	m_videoram[Layer][offset] = data;
+	m_tilemap[Layer]->mark_tile_dirty(offset >> 2);
+}
+
+u8 anoworld_state::paletteram_r(offs_t offset)
+{
+	return m_paletteram[offset];
+}
+
+void anoworld_state::paletteram_w(offs_t offset, u8 data)
+{
+	m_paletteram[offset] = data;
+
+	// one colour every four bytes, in the upper half
+	if (BIT(offset, 1))
+	{
+		const u8 rg = m_paletteram[offset & ~1];
+		const u8 b = m_paletteram[offset | 1];
+		m_palette->set_pen_color(offset >> 2, pal4bit(rg), pal4bit(rg >> 4), pal4bit(b));
+	}
 }
 
 uint32_t anoworld_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
-	u16 tile, color;
-	bitmap.fill(rgb_t::black(), cliprect);
-
-	for (int offs = 0; offs < m_videoram.bytes(); offs += 4)
-	{
-		int const sx = ((offs >> 2) % 32);
-		int const sy = (offs >> 2) / 32;
-
-		if (0)
-		{
-			tile = (m_videoram[offs + 2] | (m_videoram[offs + 3] << 8)) & 0x3fff;
-			// TODO: not enough bits for the full color banking, more view select?
-			color = (m_videoram[offs + 3] >> 6) & 0x3;
-			m_gfxdecode->gfx(1)->opaque(bitmap, cliprect,
-					tile, color,
-					0, 0,
-					8 * sx, 8 * sy);
-		}
-
-		tile = (m_videoram[offs] | (m_videoram[offs + 1] << 8)) & 0xfff;
-		// TODO: definitely requires a 1bpp conversion (native RGB?)
-		color = (m_videoram[offs + 1] >> 4) & 0xf;
-		m_gfxdecode->gfx(0)->transpen(bitmap, cliprect,
-				tile, color,
-				0, 0,
-				8 * sx, 8 * sy, 0);
-	}
-
+	m_tilemap[0]->draw(screen, bitmap, cliprect, 0, 0);
+	m_tilemap[1]->draw(screen, bitmap, cliprect, 0, 0);
 	return 0;
 }
 
 void anoworld_state::data_bank_w(offs_t offset, u8 data)
 {
-	// guess, also bit 6 actively used
-	m_databank->set_entry(data & 0x3f);
-	LOG("PPI port A data_bank_w: %02x\n", data);
+	// ROM sockets are decoded in the order u9, u8, u7, u6, u17, u16, u15, u14
+	m_databank->set_entry((data ^ 0x18) & 0x3f);
 }
 
 void anoworld_state::video_bank_w(offs_t offset, u8 data)
 {
+	// bit 5: printer strobe, the printed sheet is assumed to be taken shortly after it's done
+	if (BIT(data, 5))
+		m_paper_time = machine().time() + attotime::from_seconds(3);
+
 	m_video_view.select(BIT(data, 4));
-	// bit 2 used, video enable?
-	if (data != 0x14)
-		LOG("PPI port C video_bank_w: %02x\n", data);
+	flip_screen_set(BIT(data, 2));
+
+	// four copies of the palette, each darker than the previous one
+	if (m_palette_bank != (data & 0x03))
+	{
+		m_palette_bank = data & 0x03;
+		m_tilemap[0]->mark_all_dirty();
+	}
 }
 
 u8 anoworld_state::dma_memory_r(offs_t offset)
@@ -214,24 +275,10 @@ void anoworld_state::main_program_map(address_map &map)
 {
 	map(0x0000, 0x7fff).rom();
 	map(0x8000, 0x9fff).ram();
-	map(0xa000, 0xafff).ram();
+	map(0xa000, 0xafff).ram().w(FUNC(anoworld_state::videoram_w<0>)).share(m_videoram[0]);
 	map(0xb000, 0xbfff).view(m_video_view);
-	m_video_view[0](0xb000, 0xbfff).lrw8(
-		NAME([this] (offs_t offset) {
-			return m_paletteram[bitswap<12>(offset ^ 2, 1, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 0)];
-		}),
-		NAME([this] (offs_t offset, u8 data) {
-			const u16 pal_offset = bitswap<12>(offset ^ 2, 1, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 0);
-			m_paletteram[pal_offset] = data;
-			const u16 datax = m_paletteram[pal_offset & ~1] | (m_paletteram[pal_offset | 1] << 8);
-			const u8 r = (datax >> 0) & 0xf;
-			const u8 g = (datax >> 4) & 0xf;
-			const u8 b = (datax >> 8) & 0xf;
-
-			m_palette->set_pen_color(pal_offset >> 1, pal4bit(r), pal4bit(g), pal4bit(b));
-		})
-	);
-	m_video_view[1](0xb000, 0xbfff).ram().share("videoram");
+	m_video_view[0](0xb000, 0xbfff).rw(FUNC(anoworld_state::paletteram_r), FUNC(anoworld_state::paletteram_w));
+	m_video_view[1](0xb000, 0xbfff).ram().w(FUNC(anoworld_state::videoram_w<1>)).share(m_videoram[1]);
 
 	map(0xc000, 0xffff).bankr(m_databank);
 }
@@ -262,7 +309,8 @@ void anoworld_state::audio_program_map(address_map &map)
 {
 	map(0x0000, 0x1fff).rom();
 	map(0x4000, 0x47ff).ram();
-	map(0x8000, 0xffff).bankr(m_audiobank);
+	map(0x8000, 0xbfff).bankr(m_audiobank[0]); // samples
+	map(0xc000, 0xffff).bankr(m_audiobank[1]); // music data
 }
 
 void anoworld_state::audio_io_map(address_map &map)
@@ -270,55 +318,65 @@ void anoworld_state::audio_io_map(address_map &map)
 	map.global_mask(0xff);
 
 	map(0x00, 0x03).rw("ctc1", FUNC(z80ctc_device::read), FUNC(z80ctc_device::write));
-	map(0x04, 0x07).rw("ppi2", FUNC(i8255_device::read), FUNC(i8255_device::write));
+	map(0x04, 0x04).lw8(NAME([this] (u8 data) { m_audiobank[0]->set_entry(data & 0x1f); }));
+	map(0x05, 0x05).lw8(NAME([this] (u8 data) { m_audiobank[1]->set_entry(data & 0x1f); }));
+	map(0x06, 0x06).w("dac", FUNC(dac_byte_interface::data_w));
+	map(0x07, 0x07).w(m_soundlatch[1], FUNC(generic_latch_8_device::write));
 	map(0x08, 0x09).rw("ym", FUNC(ym3812_device::read), FUNC(ym3812_device::write));
 	map(0x0c, 0x0c).r(m_soundlatch[0], FUNC(generic_latch_8_device::read));
 }
 
 static const z80_daisy_config audio_daisy_chain[] =
 {
-//  { "ym" },
 	{ "ctc1" },
 	{ nullptr }
 };
 
-// TODO: Test Mode shows abbreviated forms, identify them all
+// names in comments are the ones shown in Test Mode
 static INPUT_PORTS_START( anoworld )
 	PORT_START("IN0")
-	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_COIN1 ) // C0?
-	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_COIN2 ) // C1?
-	PORT_DIPNAME( 0x0004, 0x0000, "IN0" )
-	PORT_DIPSETTING(      0x0000, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0004, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0008, 0x0000, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0008, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0010, 0x0000, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0010, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0020, 0x0000, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0020, DEF_STR( On ) )
-	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_OTHER ) PORT_NAME("PE?") // Paper Empty?
-	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_OTHER ) PORT_NAME("PB?") // Paper Busy?
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_COIN1 ) // C0, 1 unit
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_COIN2 ) // C1, 5 units
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_UNKNOWN ) // BU, only read by Test Mode, trackball clocks?
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_UNKNOWN ) // BD
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_CUSTOM ) PORT_CUSTOM_MEMBER(FUNC(anoworld_state::trackball_dir_r<0>)) // BL
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_CUSTOM ) PORT_CUSTOM_MEMBER(FUNC(anoworld_state::trackball_dir_r<1>)) // BR
+	PORT_BIT( 0x40, IP_ACTIVE_LOW, IPT_CUSTOM ) // PE, printer paper empty
+	PORT_BIT( 0x80, IP_ACTIVE_LOW, IPT_CUSTOM ) // PB, printer busy
 
 	PORT_START("IN1")
-	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_SERVICE1 ) // SS = Service Switch, hold to enter test mode
-	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_JOYSTICK_UP ) // SU = Service Up?
-	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_JOYSTICK_DOWN ) // SD = Service Down?
-	PORT_BIT( 0x08, IP_ACTIVE_LOW, IPT_OTHER ) PORT_NAME("PS?") // Paper Strobe?
-	PORT_DIPNAME( 0x0010, 0x0000, "IN1" )
-	PORT_DIPSETTING(      0x0000, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0010, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0020, 0x0000, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0020, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0040, 0x0000, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0040, DEF_STR( On ) )
-	PORT_DIPNAME( 0x0080, 0x0000, DEF_STR( Unknown ) )
-	PORT_DIPSETTING(      0x0000, DEF_STR( Off ) )
-	PORT_DIPSETTING(      0x0080, DEF_STR( On ) )
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON1 ) PORT_NAME("Set") // SS
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_BUTTON2 ) PORT_NAME("Up") // SU
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_BUTTON3 ) PORT_NAME("Down") // SD
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_CUSTOM ) PORT_READ_LINE_MEMBER(FUNC(anoworld_state::paper_r)) // PS, printed sheet sensor
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_SERVICE1 ) // starts without coins
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_SERVICE3 ) PORT_NAME("Coin Return") // clears the inserted coins
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_SERVICE2 ) PORT_NAME("Print Test")
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_UNKNOWN )
+
+	PORT_START("TRACK0")
+	PORT_BIT( 0xff, 0x00, IPT_TRACKBALL_X ) PORT_SENSITIVITY(50) PORT_KEYDELTA(8)
+
+	PORT_START("TRACK1")
+	PORT_BIT( 0xff, 0x00, IPT_TRACKBALL_Y ) PORT_SENSITIVITY(50) PORT_KEYDELTA(8)
+
+	PORT_START("DSW")
+	PORT_DIPNAME( 0x01, 0x01, "Price" ) PORT_DIPLOCATION("SW1:1") // presumably 100 and 500 Yen coins
+	PORT_DIPSETTING(    0x01, "3 Units" )
+	PORT_DIPSETTING(    0x00, "5 Units" )
+	PORT_DIPUNKNOWN_DIPLOC( 0x02, IP_ACTIVE_LOW, "SW1:2" )
+	PORT_DIPUNKNOWN_DIPLOC( 0x04, IP_ACTIVE_LOW, "SW1:3" )
+	PORT_DIPUNKNOWN_DIPLOC( 0x08, IP_ACTIVE_LOW, "SW1:4" )
+	PORT_DIPNAME( 0x10, 0x10, DEF_STR( Demo_Sounds ) ) PORT_DIPLOCATION("SW1:5")
+	PORT_DIPSETTING(    0x00, DEF_STR( Off ) )
+	PORT_DIPSETTING(    0x10, DEF_STR( On ) )
+	PORT_DIPNAME( 0x20, 0x20, DEF_STR( Flip_Screen ) ) PORT_DIPLOCATION("SW1:6")
+	PORT_DIPSETTING(    0x20, DEF_STR( Off ) )
+	PORT_DIPSETTING(    0x00, DEF_STR( On ) )
+	PORT_DIPNAME( 0x40, 0x40, "Freeze" ) PORT_DIPLOCATION("SW1:7") // hold Set to run
+	PORT_DIPSETTING(    0x40, DEF_STR( Off ) )
+	PORT_DIPSETTING(    0x00, DEF_STR( On ) )
+	PORT_SERVICE_DIPLOC( 0x80, IP_ACTIVE_LOW, "SW1:8" )
 INPUT_PORTS_END
 
 
@@ -345,8 +403,8 @@ const gfx_layout gfx_8x8x4 =
 };
 
 static GFXDECODE_START( gfx_anoworld )
-	GFXDECODE_ENTRY( "chars", 0, gfx_8x8x1, 0, 16 ) // TODO: identify how it gathers palette
-	GFXDECODE_ENTRY( "tiles", 0, gfx_8x8x4, 0, 16 * 8 )
+	GFXDECODE_ENTRY( "chars", 0, gfx_8x8x1, 0x400, 8 )
+	GFXDECODE_ENTRY( "tiles", 0, gfx_8x8x4, 0x000, 64 )
 GFXDECODE_END
 
 void anoworld_state::machine_start()
@@ -355,13 +413,53 @@ void anoworld_state::machine_start()
 
 	m_databank->configure_entries(0, 0x40, memregion("data")->base(), 0x4000);
 	m_databank->set_entry(0);
-	m_audiobank->configure_entries(0, 16, memregion("audiocpu")->base(), 0x8000);
-	m_audiobank->set_entry(1);
+	for (auto &bank : m_audiobank)
+	{
+		bank->configure_entries(0, 32, memregion("audiocpu")->base(), 0x4000);
+		bank->set_entry(0);
+	}
+
+	save_pointer(NAME(m_paletteram), 0x1000);
+	save_item(NAME(m_palette_bank));
+	save_item(NAME(m_track_pos));
+	save_item(NAME(m_track_dir));
+	save_item(NAME(m_paper_time));
+}
+
+TIMER_DEVICE_CALLBACK_MEMBER(anoworld_state::trackball_tick)
+{
+	for (int axis = 0; axis < 2; axis++)
+	{
+		const s8 delta = m_trackball[axis]->read() - m_track_pos[axis];
+		if (delta)
+		{
+			// one CTC count for each step, with the direction readable on IN0
+			m_track_pos[axis] += (delta > 0) ? 1 : -1;
+			const bool dir = delta < 0;
+			m_track_dir = (m_track_dir & ~(1 << axis)) | (dir ? (1 << axis) : 0);
+			if (axis)
+			{
+				m_ctc->trg1(1);
+				m_ctc->trg1(0);
+			}
+			else
+			{
+				m_ctc->trg0(1);
+				m_ctc->trg0(0);
+			}
+		}
+	}
 }
 
 void anoworld_state::machine_reset()
 {
 	m_video_view.select(0);
+
+	// WR5 selects active high ready, and memory to memory transfers never wait for it
+	m_dma->rdy_w(1);
+
+	for (int axis = 0; axis < 2; axis++)
+		m_track_pos[axis] = m_trackball[axis]->read();
 }
 
 /*
@@ -387,8 +485,8 @@ void anoworld_state::anoworld(machine_config &config)
 	m_audiocpu->set_addrmap(AS_IO, &anoworld_state::audio_io_map);
 	m_audiocpu->set_daisy_config(audio_daisy_chain);
 
-	z80ctc_device &ctc0(Z80CTC(config, "ctc0", 4_MHz_XTAL));
-	ctc0.intr_callback().set_inputline("maincpu", 0);
+	Z80CTC(config, m_ctc, 4_MHz_XTAL);
+	m_ctc->intr_callback().set_inputline("maincpu", 0);
 
 	Z80DMA(config, m_dma, 4_MHz_XTAL);
 	m_dma->out_busreq_callback().set_inputline(m_maincpu, Z80_INPUT_LINE_BUSREQ);
@@ -403,21 +501,13 @@ void anoworld_state::anoworld(machine_config &config)
 
 	z80ctc_device &ctc1(Z80CTC(config, "ctc1", 4_MHz_XTAL));
 	ctc1.intr_callback().set_inputline("audiocpu", 0);
-	// Triggers ZC0 and ZC1, for DAC playback?
-//  ctc1.zc_callback<0>().set([this] (int state) { LOGPORTS("%s: CTC1 ZC0 handler %d\n", machine().describe_context(), state); });
-//  ctc1.zc_callback<1>().set([this] (int state) { LOGPORTS("%s: CTC1 ZC1 handler %d\n", machine().describe_context(), state); });
-//  ctc1.zc_callback<2>().set([this] (int state) { LOGPORTS("%s: CTC1 ZC2 handler %d\n", machine().describe_context(), state); });
+	// ch0: sample playback, ch1 clocks ch2 for the music tempo
+	ctc1.zc_callback<1>().set("ctc1", FUNC(z80ctc_device::trg2));
 
 	i8255_device &ppi0(I8255A(config, "ppi0")); // NEC D8255AC-2
 	// PA (input) / PB (output): sound latches
 	ppi0.in_pa_callback().set(m_soundlatch[1], FUNC(generic_latch_8_device::read));
-	ppi0.in_pc_callback().set([this] () {
-		// punts to an insert coin screen if this is 0xff,
-		// reacts to D0-D7 signals in test mode.
-		//LOGPORTS("%s: PPI0 port C in\n", machine().describe_context());
-		(void)this;
-		return uint8_t(0);
-	});
+	ppi0.in_pc_callback().set_ioport("DSW");
 	// voice = 0x40, sound = 0x81
 	ppi0.out_pb_callback().set(m_soundlatch[0], FUNC(generic_latch_8_device::write));
 	ppi0.out_pc_callback().set([this] (uint8_t data) { LOGPORTS("%s: PPI0 port C out %02x\n", machine().describe_context(), data); });
@@ -427,30 +517,7 @@ void anoworld_state::anoworld(machine_config &config)
 	ppi1.out_pb_callback().set([this] (uint8_t data) { LOGPORTS("%s: PPI1 port B out %02x\n", machine().describe_context(), data); });
 	ppi1.out_pc_callback().set(FUNC(anoworld_state::video_bank_w));
 
-	i8255_device &ppi2(I8255A(config, "ppi2")); // NEC D8255AC-2
-	ppi2.in_pc_callback().set([this] () {
-		LOGPORTS("%s: PPI2 port C in\n", machine().describe_context());
-		return uint8_t(0);
-	});
-	ppi2.out_pa_callback().set(m_soundlatch[1], FUNC(generic_latch_8_device::write));
-	ppi2.out_pb_callback().set([this] (uint8_t data) {
-		// HACK: avoid initializing bank to null at PPI init
-		if (data == 0xff)
-			return;
-		if (data & 0xf0)
-			LOGPORTS("%s: PPI2 (sound) port B out %02x\n", machine().describe_context(), data);
-		// TODO: confirm me
-		const u8 sound_bank = std::min((data & 0xf) + 1, 0xf);
-		m_audiobank->set_entry(sound_bank);
-	});
-	ppi2.out_pc_callback().set([this] (uint8_t data) {
-		//LOGPORTS("%s: PPI2 port C out %02x\n", machine().describe_context(), data);
-		m_soundlatch[0]->clear_w();
-	});
-
-
-	msm6242_device &rtc(MSM6242(config, "rtc", 32.768_kHz_XTAL));
-	rtc.out_int_handler().set("ctc0", FUNC(z80ctc_device::trg3)); // source guessed
+	MSM6242(config, "rtc", 32.768_kHz_XTAL);
 
 	screen_device &screen(SCREEN(config, "screen"));
 	screen.set_refresh_hz(60);
@@ -458,16 +525,20 @@ void anoworld_state::anoworld(machine_config &config)
 	screen.set_size(32*8, 32*8);
 	screen.set_visarea(0*8, 32*8-1, 0*8, 32*8-1);
 	screen.set_screen_update(FUNC(anoworld_state::screen_update));
+	screen.screen_vblank().set(m_ctc, FUNC(z80ctc_device::trg3));
+
+	TIMER(config, "trackball").configure_periodic(FUNC(anoworld_state::trackball_tick), attotime::from_hz(2000));
 
 	GFXDECODE(config, m_gfxdecode, m_palette, gfx_anoworld);
 
-	PALETTE(config, m_palette).set_entries(0x800); //.set_format(palette_device::xRGB_444, 0x800);
+	PALETTE(config, m_palette).set_entries(0x400 + 8 * 2);
 
 	SPEAKER(config, "mono").front_center();
 
 	ym3812_device &ym(YM3812(config, "ym", 4_MHz_XTAL));
-	ym.irq_handler().set([this] (int state) { LOGPORTS("%s: YM IRQ handler %d\n", machine().describe_context(), state); });
 	ym.add_route(ALL_OUTPUTS, "mono", 0.80);
+
+	DAC_8BIT_R2R(config, "dac").add_route(ALL_OUTPUTS, "mono", 0.50); // unknown DAC
 }
 
 
@@ -506,4 +577,4 @@ ROM_END
 } // anonymous namespace
 
 
-GAME( 1989, anoworld, 0, anoworld, anoworld, anoworld_state, empty_init, ROT0, "Sunwise", "Another World (Japan, V1.8)", MACHINE_NOT_WORKING | MACHINE_NO_SOUND ) // title screen GFXs in region 1 at 0x3051 onward
+GAME( 1989, anoworld, 0, anoworld, anoworld, anoworld_state, empty_init, ROT0, "Sunwise", "Another World (Japan, V1.8)", MACHINE_NODEVICE_PRINTER | MACHINE_IMPERFECT_SOUND | MACHINE_SUPPORTS_SAVE )
