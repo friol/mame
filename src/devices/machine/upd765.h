@@ -49,6 +49,7 @@ public:
 	bool get_drq() const;
 	void tc_w(bool val);
 	void ready_w(bool val);
+	void ready_pulse_w(); // ready briefly negated, ends a data command in progress
 
 	void tc_line_w(int state) { tc_w(state == ASSERT_LINE); }
 	void reset_w(int state);

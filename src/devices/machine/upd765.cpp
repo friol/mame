@@ -453,6 +453,41 @@ void upd765_family_device::ready_w(bool _ready)
 	external_ready = _ready;
 }
 
+void upd765_family_device::ready_pulse_w()
+{
+	if(main_phase != PHASE_EXEC)
+		return;
+
+	for(auto &fi : flopi) {
+		switch(fi.main_state) {
+		case READ_DATA:
+		case WRITE_DATA:
+		case READ_TRACK:
+		case FORMAT_TRACK:
+		case READ_ID:
+		case SCAN_DATA:
+			live_abort();
+			fi.tm->adjust(attotime::never);
+			xfer_in_progress = false;
+			fifo_expected = 0;
+			fifo_pos = 0;
+			disable_transfer();
+
+			main_phase = PHASE_RESULT;
+			result[0] = fi.st0 | ST0_ABRT | ST0_NR;
+			result[1] = st1;
+			result[2] = st2;
+			result[3] = command[2];
+			result[4] = command[3];
+			result[5] = command[4];
+			result[6] = command[5];
+			result_pos = 7;
+			command_end(fi, true);
+			return;
+		}
+	}
+}
+
 bool upd765_family_device::get_ready(int fid)
 {
 	if(ready_connected)
@@ -1281,8 +1316,9 @@ void upd765_family_device::live_run(attotime limit)
 			break;
 
 		case WRITE_TRACK_PRE_SECTORS:
+			// four ID bytes for each sector, and no more
 			if(!cur_live.byte_counter && command[3])
-				fifo_expect(4, true);
+				fifo_expect(4 * command[3], true);
 			if(mfm) {
 				if(cur_live.byte_counter < 80)
 					live_write_mfm(0x4e);
@@ -1320,10 +1356,8 @@ void upd765_family_device::live_run(attotime limit)
 			break;
 
 		case WRITE_TRACK_SECTOR:
-			if(!cur_live.byte_counter) {
+			if(!cur_live.byte_counter)
 				command[3]--;
-				fifo_expect(4, true);
-			}
 			if(mfm) {
 				if(cur_live.byte_counter < 12)
 					live_write_mfm(0x00);
@@ -2581,12 +2615,14 @@ void upd765_family_device::format_track_continue(floppy_info &fi)
 			LOGSTATE("WAIT_INDEX_DONE\n");
 			fi.sub_state = TRACK_DONE;
 			LOGSTATE("WRITE_TRACK_PRE_SECTORS\n");
+			xfer_in_progress = true;
 			live_start(fi, WRITE_TRACK_PRE_SECTORS);
 			cur_live.pll.start_writing(machine().time(), cur_live.fi->dev);
 			return;
 
 		case TRACK_DONE:
 			LOGSTATE("TRACK_DONE\n");
+			xfer_in_progress = false;
 			main_phase = PHASE_RESULT;
 			result[0] = fi.st0;
 			result[1] = st1;
