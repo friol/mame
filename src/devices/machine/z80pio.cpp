@@ -119,7 +119,7 @@ int z80pio_device::z80daisy_irq_ack()
 	{
 		pio_port &port = m_port[index];
 
-		if (port.m_ip)
+		if (port.m_ie && port.m_ip)
 		{
 			if (LOG) logerror("Z80PIO Port %c Interrupt Acknowledge\n", 'A' + index);
 
