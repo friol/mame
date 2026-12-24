@@ -195,6 +195,7 @@ const double XTAL::known_xtals[] = {
 	 10'644'500, // 10.6445_MHz_XTAL       TRS-80 Model I
 	 10'687'500, // 10.6875_MHz_XTAL       BBC Bridge Companion
 	 10'694'250, // 10.69425_MHz_XTAL      Xerox 820
+	 10'701'600, // 10.7016_MHz_XTAL       Intel iPDS
 	 10'717'200, // 10.7172_MHz_XTAL       Eltec EurocomII
 	 10'730'000, // 10.73_MHz_XTAL         Ruleta RE-900 VDP Clock
 	 10'733'000, // 10.733_MHz_XTAL        The Fairyland Story
