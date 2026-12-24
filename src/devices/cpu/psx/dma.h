@@ -29,6 +29,9 @@ public:
 	void install_read_handler( int n_channel, read_delegate p_fn_dma_read );
 	void install_write_handler( int n_channel, write_delegate p_fn_dma_write );
 
+	// GPU drawing time isn't emulated, so the end of a linked list is signalled after a fixed time (in 33.8688MHz cycles).
+	void set_linked_list_end_ticks( uint32_t n_ticks ) { m_linked_list_end_ticks = n_ticks; }
+
 	void write(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	uint32_t read(offs_t offset, uint32_t mem_mask = ~0);
 
@@ -61,6 +64,7 @@ private:
 	psx_dma_channel m_channel[7];
 	uint32_t m_dpcp;
 	uint32_t m_dicr;
+	uint32_t m_linked_list_end_ticks;
 
 	devcb_write_line m_irq_handler;
 };

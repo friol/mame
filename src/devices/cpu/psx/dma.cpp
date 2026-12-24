@@ -25,7 +25,7 @@
 #define LOGIRQ(...)   LOGMASKED(LOG_IRQ, __VA_ARGS__)
 
 psxdma_device::psxdma_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) :
-	device_t(mconfig, PSX_DMA, tag, owner, clock), m_ram(), m_ramsize(0), m_dpcp(0), m_dicr(0),
+	device_t(mconfig, PSX_DMA, tag, owner, clock), m_ram(), m_ramsize(0), m_dpcp(0), m_dicr(0), m_linked_list_end_ticks(500),
 	m_irq_handler(*this)
 {
 }
@@ -156,7 +156,7 @@ TIMER_CALLBACK_MEMBER(psxdma_device::dma_finished)
 					dma->n_base = n_address;
 					//HACK: fixes pse bios 2.x & other texture uploading issues, breaks kdeadeye test mode, gtrfrk7m & gtrkfrk8m loading
 					//dma_start_timer( index, 19000 );
-					dma_start_timer(index, 500);
+					dma_start_timer(index, m_linked_list_end_ticks);
 					return;
 				}
 				if (n_total > 65535)
