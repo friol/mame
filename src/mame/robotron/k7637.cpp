@@ -1,0 +1,416 @@
+// license:BSD-3-Clause
+// copyright-holders:friol
+/***************************************************************************
+
+    Robotron K7637 serial keyboard
+
+    High level emulation of the K7637.50 (standard latin layout).
+
+    9600 baud, 8 data bits, odd parity, 1 stop bit.  Every key sends one byte.
+
+    The keyboard has a U880 CPU, but no UART.  It recognizes commands only by
+    counting the falling edges of the serial data, consequently the values
+    used by the host are somewhat unusual:
+
+    00      reset
+    20      toggle caps LED
+    44      bell
+    52      toggle LED 0
+    55 20   toggle LED 1
+    55 44   toggle LED 2
+    55 52   toggle LED 3
+    55 55   toggle LED 4
+
+    Every command is acknowledged with the type code (80).
+
+    The three lock switches are an optional unit.  SIOS ignores all keys until
+    one of them has been used.
+
+    References:
+    - "Serviceplaene K7637.XX"
+    - firmware (T 716.0001)
+
+    TODO:
+    - bell
+    - the firmware can be dumped, low level emulation should be possible
+
+****************************************************************************/
+
+#include "emu.h"
+#include "k7637.h"
+
+#include "machine/keyboard.ipp"
+
+//#define VERBOSE 1
+#include "logmacro.h"
+
+
+DEFINE_DEVICE_TYPE(K7637, k7637_device, "k7637", "Robotron K7637 keyboard")
+
+
+// key codes, by matrix position
+const uint8_t k7637_device::s_codes[4][128] =
+{
+	{ // normal
+		0xaf, 0x00, 0x39, 0x33, 0x36, 0x2c, 0xb0, 0x00, 0xa3, 0x63, 0x32, 0x64, 0x65, 0x20, 0x33, 0x76,
+		0xcc, 0x00, 0x38, 0x32, 0x35, 0xb1, 0x1b, 0x00, 0xa0, 0x00, 0x91, 0x5c, 0x61, 0xfe, 0x00, 0x7a,
+		0xcb, 0x00, 0x37, 0x31, 0x34, 0x30, 0x13, 0x00, 0xa8, 0x62, 0x74, 0x66, 0x72, 0x00, 0x34, 0x67,
+		0xc7, 0x95, 0x5e, 0x9b, 0x9f, 0x96, 0xc8, 0x9a, 0xc4, 0x2e, 0x38, 0x6b, 0x69, 0x00, 0xc3, 0x6c,
+		0xc9, 0xca, 0xb9, 0x94, 0x2d, 0x97, 0x10, 0x9c, 0xbb, 0x6e, 0x35, 0x68, 0x79, 0x00, 0xc1, 0x00,
+		0xc6, 0x3a, 0x2d, 0x5b, 0x40, 0x00, 0x30, 0x5d, 0x00, 0x00, 0x2e, 0xc0, 0x00, 0x00, 0x00, 0x00,
+		0xc2, 0x6d, 0x36, 0x6a, 0x75, 0x00, 0x37, 0x2c, 0xa1, 0x78, 0x31, 0x71, 0x77, 0x00, 0xa2, 0x73,
+		0xc5, 0x2f, 0x6f, 0x3b, 0x70, 0xff, 0x39, 0x00, 0xa9, 0xaa, 0xab, 0x00, 0x00, 0x00, 0x00, 0x00
+	},
+	{ // shift
+		0xaf, 0x00, 0x39, 0x33, 0x36, 0x2c, 0xb0, 0x00, 0xa3, 0x43, 0x22, 0x44, 0x45, 0x20, 0x23, 0x56,
+		0xcc, 0x00, 0x38, 0x32, 0x35, 0xb1, 0x1b, 0x00, 0xa0, 0x00, 0x91, 0x7c, 0x41, 0xfe, 0x00, 0x5a,
+		0x99, 0x00, 0x37, 0x31, 0x34, 0x30, 0x13, 0x00, 0x93, 0x42, 0x54, 0x46, 0x52, 0x00, 0x24, 0x47,
+		0xbe, 0x95, 0x7e, 0x9b, 0x9f, 0x96, 0xbc, 0x9a, 0xc4, 0x3e, 0x28, 0x4b, 0x49, 0x00, 0xf8, 0x4c,
+		0xc9, 0x98, 0xb9, 0x94, 0x2d, 0x97, 0x10, 0x9c, 0xb3, 0x4e, 0x25, 0x48, 0x59, 0x00, 0xfa, 0x00,
+		0xfd, 0x2a, 0x3d, 0x7b, 0x60, 0x00, 0x5f, 0x7d, 0x00, 0x00, 0x2e, 0xc0, 0x00, 0x00, 0x00, 0x00,
+		0xf9, 0x4d, 0x26, 0x4a, 0x55, 0x00, 0x27, 0x3c, 0xa1, 0x58, 0x21, 0x51, 0x57, 0x00, 0xa2, 0x53,
+		0xfc, 0x3f, 0x4f, 0x2b, 0x50, 0xff, 0x29, 0x00, 0xa9, 0xaa, 0xab, 0x00, 0x00, 0x00, 0x00, 0x00
+	},
+	{ // control
+		0xaf, 0x00, 0x39, 0x33, 0x36, 0x2c, 0xb0, 0x00, 0xa3, 0x03, 0x22, 0x04, 0x05, 0x20, 0x23, 0x16,
+		0xcc, 0x00, 0x38, 0x32, 0x35, 0xb1, 0x1b, 0x00, 0xa0, 0x00, 0x91, 0x7c, 0x01, 0xfe, 0x00, 0x1a,
+		0x99, 0x00, 0x37, 0x31, 0x34, 0x30, 0x13, 0x00, 0x93, 0x02, 0x14, 0x06, 0x12, 0x00, 0x24, 0x07,
+		0xbe, 0x95, 0x7e, 0x9b, 0x9f, 0x96, 0xbc, 0x9a, 0xc4, 0x3e, 0x28, 0x0b, 0x09, 0x00, 0xf8, 0x0c,
+		0xc9, 0x98, 0xb9, 0x94, 0x2d, 0x97, 0x10, 0x9c, 0xb3, 0x0e, 0x25, 0x08, 0x19, 0x00, 0xfa, 0x00,
+		0xfd, 0x2a, 0x3d, 0x7b, 0x60, 0x00, 0x5f, 0x7d, 0x00, 0x00, 0x2e, 0xc0, 0x00, 0x00, 0x00, 0x00,
+		0xf9, 0x0d, 0x26, 0x0a, 0x15, 0x00, 0x27, 0x3c, 0xa1, 0x18, 0x21, 0x11, 0x17, 0x00, 0xa2, 0x13,
+		0xfc, 0x3f, 0x0f, 0x2b, 0x10, 0xff, 0x29, 0x00, 0xa9, 0xaa, 0xab, 0x00, 0x00, 0x00, 0x00, 0x00
+	},
+	{ // control and shift
+		0xaf, 0x00, 0x39, 0x33, 0x36, 0x2c, 0xb0, 0x00, 0xa3, 0x03, 0x32, 0x04, 0x05, 0x20, 0x33, 0x16,
+		0xcc, 0x00, 0x38, 0x32, 0x35, 0xb1, 0x1b, 0x00, 0xa0, 0x00, 0x91, 0x5c, 0x01, 0xfe, 0x00, 0x1a,
+		0xcb, 0x00, 0x37, 0x31, 0x34, 0x30, 0x13, 0x00, 0xa8, 0x02, 0x14, 0x06, 0x12, 0x00, 0x34, 0x07,
+		0xc7, 0x95, 0x5e, 0x9b, 0x9f, 0x96, 0xc8, 0x9a, 0xc4, 0x2e, 0x38, 0x0b, 0x09, 0x00, 0xc3, 0x0c,
+		0xc9, 0xca, 0xb9, 0x94, 0x2d, 0x97, 0x10, 0x9c, 0xbb, 0x0e, 0x35, 0x08, 0x19, 0x00, 0xc1, 0x00,
+		0xc6, 0x3a, 0x2d, 0x5b, 0x40, 0x00, 0x30, 0x5d, 0x00, 0x00, 0x2e, 0xc0, 0x00, 0x00, 0x00, 0x00,
+		0xc2, 0x0d, 0x36, 0x0a, 0x15, 0x00, 0x37, 0x2c, 0xa1, 0x18, 0x31, 0x11, 0x17, 0x00, 0xa2, 0x13,
+		0xc5, 0x2f, 0x0f, 0x3b, 0x10, 0xff, 0x39, 0x00, 0xa9, 0xaa, 0xab, 0x00, 0x00, 0x00, 0x00, 0x00
+	}
+};
+
+
+static INPUT_PORTS_START( k7637 )
+	PORT_START("ROW.0")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Reset") PORT_CODE(KEYCODE_DEL) PORT_CHAR(UCHAR_MAMEKEY(DEL))
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 9") PORT_CODE(KEYCODE_9_PAD) PORT_CHAR(UCHAR_MAMEKEY(9_PAD))
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 3") PORT_CODE(KEYCODE_3_PAD) PORT_CHAR(UCHAR_MAMEKEY(3_PAD))
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 6") PORT_CODE(KEYCODE_6_PAD) PORT_CHAR(UCHAR_MAMEKEY(6_PAD))
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad ,") PORT_CODE(KEYCODE_DEL_PAD)
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("M") PORT_CODE(KEYCODE_NUMLOCK)
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_UNUSED )
+
+	PORT_START("ROW.1")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Selector 3")
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_C) PORT_CHAR('c') PORT_CHAR('C') PORT_CHAR(0x03)
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_2) PORT_CHAR('2') PORT_CHAR('"')
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_D) PORT_CHAR('d') PORT_CHAR('D') PORT_CHAR(0x04)
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_E) PORT_CHAR('e') PORT_CHAR('E') PORT_CHAR(0x05)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Space") PORT_CODE(KEYCODE_SPACE) PORT_CHAR(' ')
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_3) PORT_CHAR('3') PORT_CHAR('#')
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_V) PORT_CHAR('v') PORT_CHAR('V') PORT_CHAR(0x16)
+
+	PORT_START("ROW.2")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF12") PORT_CODE(KEYCODE_F12) PORT_CHAR(UCHAR_MAMEKEY(F12))
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 8") PORT_CODE(KEYCODE_8_PAD) PORT_CHAR(UCHAR_MAMEKEY(8_PAD))
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 2") PORT_CODE(KEYCODE_2_PAD) PORT_CHAR(UCHAR_MAMEKEY(2_PAD))
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 5") PORT_CODE(KEYCODE_5_PAD) PORT_CHAR(UCHAR_MAMEKEY(5_PAD))
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 00") PORT_CODE(KEYCODE_SLASH_PAD)
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Esc") PORT_CODE(KEYCODE_ESC) PORT_CHAR(27)
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_UNUSED )
+
+	PORT_START("ROW.3")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Selector 0")
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Tab") PORT_CODE(KEYCODE_TAB) PORT_CHAR(9)
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_BACKSLASH2) PORT_CHAR('\\') PORT_CHAR('|')
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_A) PORT_CHAR('a') PORT_CHAR('A') PORT_CHAR(0x01)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("ET2") PORT_CODE(KEYCODE_RALT)
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_Z) PORT_CHAR('z') PORT_CHAR('Z') PORT_CHAR(0x1a)
+
+	PORT_START("ROW.4")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF11 / Er Inp") PORT_CODE(KEYCODE_F11) PORT_CHAR(UCHAR_MAMEKEY(F11))
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 7") PORT_CODE(KEYCODE_7_PAD) PORT_CHAR(UCHAR_MAMEKEY(7_PAD))
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 1") PORT_CODE(KEYCODE_1_PAD) PORT_CHAR(UCHAR_MAMEKEY(1_PAD))
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 4") PORT_CODE(KEYCODE_4_PAD) PORT_CHAR(UCHAR_MAMEKEY(4_PAD))
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad 0") PORT_CODE(KEYCODE_0_PAD) PORT_CHAR(UCHAR_MAMEKEY(0_PAD))
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("HLT") PORT_CODE(KEYCODE_PAUSE) PORT_CHAR(UCHAR_MAMEKEY(PAUSE))
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_UNUSED )
+
+	PORT_START("ROW.5")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Ins Mode / Ins Line") PORT_CODE(KEYCODE_INSERT) PORT_CHAR(UCHAR_MAMEKEY(INSERT))
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_B) PORT_CHAR('b') PORT_CHAR('B') PORT_CHAR(0x02)
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_T) PORT_CHAR('t') PORT_CHAR('T') PORT_CHAR(0x14)
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_F) PORT_CHAR('f') PORT_CHAR('F') PORT_CHAR(0x06)
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_R) PORT_CHAR('r') PORT_CHAR('R') PORT_CHAR(0x12)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_4) PORT_CHAR('4') PORT_CHAR('$')
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_G) PORT_CHAR('g') PORT_CHAR('G') PORT_CHAR(0x07)
+
+	PORT_START("ROW.6")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF7 / FM") PORT_CODE(KEYCODE_F7) PORT_CHAR(UCHAR_MAMEKEY(F7))
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Down") PORT_CODE(KEYCODE_DOWN) PORT_CHAR(UCHAR_MAMEKEY(DOWN))
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_EQUALS) PORT_CHAR('^') PORT_CHAR('~')
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Home") PORT_CODE(KEYCODE_HOME) PORT_CHAR(UCHAR_MAMEKEY(HOME))
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Back Tab") PORT_CODE(KEYCODE_END) PORT_CHAR(UCHAR_MAMEKEY(END))
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Left") PORT_CODE(KEYCODE_LEFT) PORT_CHAR(UCHAR_MAMEKEY(LEFT))
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF8 / Dup") PORT_CODE(KEYCODE_F8) PORT_CHAR(UCHAR_MAMEKEY(F8))
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Return") PORT_CODE(KEYCODE_RCONTROL)
+
+	PORT_START("ROW.7")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF4") PORT_CODE(KEYCODE_F4) PORT_CHAR(UCHAR_MAMEKEY(F4))
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_STOP) PORT_CHAR('.') PORT_CHAR('>')
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_8) PORT_CHAR('8') PORT_CHAR('(')
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_K) PORT_CHAR('k') PORT_CHAR('K') PORT_CHAR(0x0b)
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_I) PORT_CHAR('i') PORT_CHAR('I') PORT_CHAR(0x09)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF3 / PA3") PORT_CODE(KEYCODE_F3) PORT_CHAR(UCHAR_MAMEKEY(F3))
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_L) PORT_CHAR('l') PORT_CHAR('L') PORT_CHAR(0x0c)
+
+	PORT_START("ROW.8")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF9") PORT_CODE(KEYCODE_F9) PORT_CHAR(UCHAR_MAMEKEY(F9))
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF10 / Er EOF") PORT_CODE(KEYCODE_F10) PORT_CHAR(UCHAR_MAMEKEY(F10))
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("CE") PORT_CODE(KEYCODE_PLUS_PAD)
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Up") PORT_CODE(KEYCODE_UP) PORT_CHAR(UCHAR_MAMEKEY(UP))
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad -") PORT_CODE(KEYCODE_MINUS_PAD) PORT_CHAR(UCHAR_MAMEKEY(MINUS_PAD))
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Right") PORT_CODE(KEYCODE_RIGHT) PORT_CHAR(UCHAR_MAMEKEY(RIGHT))
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Print") PORT_CODE(KEYCODE_PRTSCR) PORT_CHAR(UCHAR_MAMEKEY(PRTSCR))
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Up Left") PORT_CODE(KEYCODE_TILDE)
+
+	PORT_START("ROW.9")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Del Char / Del Line") PORT_CODE(KEYCODE_BACKSPACE) PORT_CHAR(8)
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_N) PORT_CHAR('n') PORT_CHAR('N') PORT_CHAR(0x0e)
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_5) PORT_CHAR('5') PORT_CHAR('%')
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_H) PORT_CHAR('h') PORT_CHAR('H') PORT_CHAR(0x08)
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_Y) PORT_CHAR('y') PORT_CHAR('Y') PORT_CHAR(0x19)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF1 / PA1") PORT_CODE(KEYCODE_F1) PORT_CHAR(UCHAR_MAMEKEY(F1))
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_UNUSED )
+
+	PORT_START("ROW.A")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF2 / PA2") PORT_CODE(KEYCODE_F2) PORT_CHAR(UCHAR_MAMEKEY(F2))
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_QUOTE) PORT_CHAR(':') PORT_CHAR('*')
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_MINUS) PORT_CHAR('-') PORT_CHAR('=')
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_CLOSEBRACE) PORT_CHAR('[') PORT_CHAR('{')
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_OPENBRACE) PORT_CHAR('@') PORT_CHAR('`')
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_0) PORT_CHAR('0') PORT_CHAR('_')
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_BACKSLASH) PORT_CHAR(']') PORT_CHAR('}')
+
+	PORT_START("ROW.B")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Keypad .") PORT_CODE(KEYCODE_ASTERISK)
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Enter") PORT_CODE(KEYCODE_ENTER_PAD)
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF6 / Rec") PORT_CODE(KEYCODE_F6) PORT_CHAR(UCHAR_MAMEKEY(F6))
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_UNUSED )
+
+	PORT_START("ROW.C")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_M) PORT_CHAR('m') PORT_CHAR('M') PORT_CHAR(0x0d)
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_6) PORT_CHAR('6') PORT_CHAR('&')
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_J) PORT_CHAR('j') PORT_CHAR('J') PORT_CHAR(0x0a)
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_U) PORT_CHAR('u') PORT_CHAR('U') PORT_CHAR(0x15)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_7) PORT_CHAR('7') PORT_CHAR('\'')
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_COMMA) PORT_CHAR(',') PORT_CHAR('<')
+
+	PORT_START("ROW.D")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Selector 1")
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_X) PORT_CHAR('x') PORT_CHAR('X') PORT_CHAR(0x18)
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_1) PORT_CHAR('1') PORT_CHAR('!')
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_Q) PORT_CHAR('q') PORT_CHAR('Q') PORT_CHAR(0x11)
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_W) PORT_CHAR('w') PORT_CHAR('W') PORT_CHAR(0x17)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Selector 2")
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_S) PORT_CHAR('s') PORT_CHAR('S') PORT_CHAR(0x13)
+
+	PORT_START("ROW.E")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("PF5 / Clear") PORT_CODE(KEYCODE_F5) PORT_CHAR(UCHAR_MAMEKEY(F5))
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_SLASH) PORT_CHAR('/') PORT_CHAR('?')
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_O) PORT_CHAR('o') PORT_CHAR('O') PORT_CHAR(0x0f)
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_COLON) PORT_CHAR(';') PORT_CHAR('+')
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_P) PORT_CHAR('p') PORT_CHAR('P') PORT_CHAR(0x10)
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("ET1") PORT_CODE(KEYCODE_ENTER) PORT_CHAR(13)
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_CODE(KEYCODE_9) PORT_CHAR('9') PORT_CHAR(')')
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Shift Lock") PORT_CODE(KEYCODE_CAPSLOCK) PORT_CHAR(UCHAR_MAMEKEY(CAPSLOCK))
+
+	PORT_START("ROW.F")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Lock 1") PORT_CODE(KEYCODE_PGUP) PORT_CHAR(UCHAR_MAMEKEY(PGUP))
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Lock 2") PORT_CODE(KEYCODE_PGDN) PORT_CHAR(UCHAR_MAMEKEY(PGDN))
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Lock 3")
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x10, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x20, IP_ACTIVE_HIGH, IPT_UNUSED )
+	PORT_BIT( 0x40, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Ctrl") PORT_CODE(KEYCODE_LCONTROL) PORT_CHAR(UCHAR_SHIFT_2)
+	PORT_BIT( 0x80, IP_ACTIVE_HIGH, IPT_KEYBOARD ) PORT_NAME("Shift") PORT_CODE(KEYCODE_LSHIFT) PORT_CODE(KEYCODE_RSHIFT) PORT_CHAR(UCHAR_SHIFT_1)
+INPUT_PORTS_END
+
+ioport_constructor k7637_device::device_input_ports() const
+{
+	return INPUT_PORTS_NAME(k7637);
+}
+
+
+k7637_device::k7637_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: device_t(mconfig, K7637, tag, owner, clock)
+	, device_buffered_serial_interface<16U>(mconfig, *this)
+	, device_matrix_keyboard_interface<16U>(mconfig, *this,
+			"ROW.0", "ROW.1", "ROW.2", "ROW.3", "ROW.4", "ROW.5", "ROW.6", "ROW.7",
+			"ROW.8", "ROW.9", "ROW.A", "ROW.B", "ROW.C", "ROW.D", "ROW.E", "ROW.F")
+	, m_txd_handler(*this)
+	, m_leds(*this, "led%u", 0U)
+	, m_led_state(0)
+	, m_prefix(false)
+	, m_shift(false)
+	, m_shift_lock(false)
+	, m_control(false)
+{
+}
+
+void k7637_device::device_start()
+{
+	save_item(NAME(m_led_state));
+	save_item(NAME(m_prefix));
+	save_item(NAME(m_shift));
+	save_item(NAME(m_shift_lock));
+	save_item(NAME(m_control));
+}
+
+void k7637_device::device_reset()
+{
+	set_data_frame(1, 8, PARITY_ODD, STOP_BITS_1);
+	set_rate(9600);
+	receive_register_reset();
+	transmit_register_reset();
+	clear_fifo();
+	m_txd_handler(1);
+
+	reset_key_state();
+	start_processing(attotime::from_hz(1600));
+
+	m_shift = false;
+	m_control = false;
+	initialize();
+}
+
+void k7637_device::initialize()
+{
+	m_prefix = false;
+	m_shift_lock = false;
+	m_led_state = 0;
+	for (auto &led : m_leds)
+		led = 0;
+}
+
+void k7637_device::toggle_led(unsigned n)
+{
+	m_led_state ^= 1 << n;
+	m_leds[n] = BIT(m_led_state, n);
+}
+
+void k7637_device::tra_callback()
+{
+	m_txd_handler(transmit_register_get_data_bit());
+}
+
+void k7637_device::received_byte(uint8_t data)
+{
+	LOG("command %02x\n", data);
+
+	if (m_prefix)
+	{
+		m_prefix = false;
+		switch (data)
+		{
+		case 0x00: initialize(); break;
+		case 0x20: toggle_led(1); break;
+		case 0x44: toggle_led(2); break;
+		case 0x52: toggle_led(3); break;
+		case 0x55: toggle_led(4); break;
+		}
+	}
+	else
+	{
+		switch (data)
+		{
+		case 0x00: initialize(); break;
+		case 0x20: toggle_led(5); break;
+		case 0x44: break;
+		case 0x52: toggle_led(0); break;
+		case 0x55: m_prefix = true; return;
+		}
+	}
+
+	transmit_byte(0x80);
+}
+
+void k7637_device::send_key(uint8_t row, uint8_t column)
+{
+	unsigned const table = (m_control ? 2 : 0) | ((m_shift || m_shift_lock) ? 1 : 0);
+	uint8_t const code = s_codes[table][(row << 3) | column];
+	if (code)
+		transmit_byte(code);
+}
+
+void k7637_device::key_make(uint8_t row, uint8_t column)
+{
+	uint8_t const key = (row << 3) | column;
+	switch (key)
+	{
+	case 0x77:
+		m_shift_lock = true;
+		return;
+	case 0x7e:
+		m_control = true;
+		return;
+	case 0x7f:
+		m_shift = true;
+		m_shift_lock = false;
+		return;
+	}
+
+	send_key(row, column);
+
+	// only a few keys are repeated
+	switch (s_codes[0][key])
+	{
+	case 0x20:
+	case 0x94:
+	case 0x95:
+	case 0x96:
+	case 0x97:
+		typematic_start(row, column, attotime::from_msec(500), attotime::from_msec(100));
+		break;
+	default:
+		typematic_stop();
+		break;
+	}
+}
+
+void k7637_device::key_repeat(uint8_t row, uint8_t column)
+{
+	send_key(row, column);
+}
+
+void k7637_device::key_break(uint8_t row, uint8_t column)
+{
+	if (typematic_is(row, column))
+		typematic_stop();
+
+	switch ((row << 3) | column)
+	{
+	case 0x7e: m_control = false; break;
+	case 0x7f: m_shift = false; break;
+	}
+}
