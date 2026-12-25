@@ -768,10 +768,6 @@ std::pair<std::error_condition, std::string> floppy_image_device::call_load()
 
 void floppy_image_device::call_unload()
 {
-	// finish any write in progress, there is nothing to write to afterwards
-	if (m_image)
-		write_end(machine().time());
-
 	cache_clear();
 	m_dskchg = 0;
 
