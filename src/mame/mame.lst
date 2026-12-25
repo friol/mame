@@ -32225,8 +32225,6 @@ megadpkrb
 ngold
 ngolda
 ngoldb
-olym65bj
-olym65wc
 op5cards
 phnxjokr
 pk5_07sb
@@ -33363,6 +33361,10 @@ nsmpoker
 
 @source:misc/odyssey.cpp
 odyssey
+
+@source:misc/olym65.cpp
+olym65bj
+olym65wc
 
 @source:misc/oneshot.cpp
 maddonna
