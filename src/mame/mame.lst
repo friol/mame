@@ -34144,6 +34144,7 @@ moogsource
 
 @source:morrow/microdec.cpp
 md2
+md2r2
 md3
 
 @source:morrow/mpz80.cpp

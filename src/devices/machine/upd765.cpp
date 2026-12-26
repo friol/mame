@@ -733,7 +733,9 @@ void upd765_family_device::fifo_w(uint8_t data)
 		break;
 	}
 	case PHASE_EXEC:
-		if(internal_drq) {
+		// In non-DMA mode the host may pulse TC just before writing the last
+		// byte: it had already been requested, so it still has to be accepted.
+		if(internal_drq || ((spec & SPEC_ND) && tc_done && fifo_write && !fifo_pos)) {
 			fifo_push(data, false);
 			return;
 		}
@@ -2579,6 +2581,7 @@ void upd765_family_device::format_track_continue(floppy_info &fi)
 
 		case WAIT_INDEX_DONE:
 			LOGSTATE("WAIT_INDEX_DONE\n");
+			xfer_in_progress = true;
 			fi.sub_state = TRACK_DONE;
 			LOGSTATE("WRITE_TRACK_PRE_SECTORS\n");
 			live_start(fi, WRITE_TRACK_PRE_SECTORS);
@@ -2587,6 +2590,7 @@ void upd765_family_device::format_track_continue(floppy_info &fi)
 
 		case TRACK_DONE:
 			LOGSTATE("TRACK_DONE\n");
+			xfer_in_progress = false;
 			main_phase = PHASE_RESULT;
 			result[0] = fi.st0;
 			result[1] = st1;
