@@ -255,8 +255,32 @@ void i8256_device::device_reset()
 
 TIMER_CALLBACK_MEMBER(i8256_device::timer_check)
 {
+	// timers 2+4 and 3+5 can be cascaded into 16-bit counters (timer 4/5 is the high byte)
+	for (int hi = 3; hi <= 4; ++hi)
+	{
+		const int lo = hi - 2;
+		if (!BIT(m_mode, (hi == 3) ? I8256_MODE_T24 : I8256_MODE_T35))
+			continue;
+
+		uint16_t count = (m_timers[hi] << 8) | m_timers[lo];
+		if (count > 0)
+		{
+			count--;
+			m_timers[hi] = count >> 8;
+			m_timers[lo] = count & 0xff;
+			if (count == 0 && BIT(m_interrupts, timer_interrupt[hi]))
+			{
+				m_current_interrupt_level = timer_interrupt[hi];
+				m_out_int_cb(1);
+			}
+		}
+	}
+
 	for (int i = 0; i < 5; ++i)
 	{
+		if (((i == 1 || i == 3) && BIT(m_mode, I8256_MODE_T24)) || ((i == 2 || i == 4) && BIT(m_mode, I8256_MODE_T35)))
+			continue;
+
 		if (m_timers[i] > 0)
 		{
 			m_timers[i]--;
@@ -298,7 +322,7 @@ uint8_t i8256_device::read(offs_t offset)
 		case I8256_REG_BUFFER:
 			return m_rx_buffer;
 		case I8256_REG_PORT1:
-			return m_port1_int;
+			return p1_r();
 		case I8256_REG_PORT2:
 			return m_port2_int;
 		case I8256_REG_TIMER1:
@@ -406,6 +430,11 @@ void i8256_device::write(offs_t offset, u8 data)
 		case I8256_REG_TIMER4:
 		case I8256_REG_TIMER5:
 			m_timers[reg-10] = data;
+			// loading the high byte of a cascaded pair sets the low byte to 0xff
+			if (reg == I8256_REG_TIMER4 && BIT(m_mode, I8256_MODE_T24))
+				m_timers[1] = 0xff;
+			if (reg == I8256_REG_TIMER5 && BIT(m_mode, I8256_MODE_T35))
+				m_timers[2] = 0xff;
 			break;
 		case I8256_REG_STATUS:
 			m_modification = data;
