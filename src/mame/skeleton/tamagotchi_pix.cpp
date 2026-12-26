@@ -42,7 +42,8 @@ Memory map and hardware as used by the tamapix firmware:
 40000000  8 timers, 0x1000 apart
 40008000  watchdog (probably)
 40011000  I2C (PCF8563 compatible clock at address 0x51)
-40018000  GPIO ports, 0x1000 apart (probably)
+40018000  GPIO ports, 0x1000 apart; the three buttons are bits 0-2 of port 2
+40022000  SPI flash controller
 4003a000  ADC, interrupt 9 (battery level)
 40040000  PSRAM controller (probably)
 40050000  graphics unit, frame interrupt is interrupt 4
@@ -53,7 +54,7 @@ Memory map and hardware as used by the tamapix firmware:
 Status: FreeRTOS and the application start, the LCD is initialised and the
 application reaches its frame loop.  Only the sprites of the graphics unit are
 drawn, from what has been worked out so far.  The ADC always reports a charged
-battery.  There are no timers, GPIO, input or sound.  Other registers return
+battery.  The buttons work.  There are no timers, flash programming or sound.  Other registers return
 the last value written (enable VERBOSE to log the accesses).
 
 *******************************************************************************/
@@ -86,6 +87,8 @@ public:
 		, m_maincpu(*this, "maincpu")
 		, m_screen(*this, "screen")
 		, m_lcdc(*this, "lcdc")
+		, m_buttons(*this, "BUTTONS")
+		, m_power(*this, "POWER")
 		, m_flash(*this, "maincpu")
 		, m_pram(*this, "pram")
 		, m_bootrom(*this, "bootrom", 0x10000, ENDIANNESS_LITTLE)
@@ -103,6 +106,8 @@ private:
 	required_device<cortexm3_device> m_maincpu;
 	required_device<screen_device> m_screen;
 	required_device<st7735_lcdc_device> m_lcdc;
+	required_ioport m_buttons;
+	required_ioport m_power;
 	required_region_ptr<u32> m_flash;
 	required_shared_ptr<u32> m_pram;
 	memory_share_creator<u32> m_bootrom;
@@ -132,6 +137,7 @@ private:
 	void periph_w(u32 address, u32 data, u32 mem_mask);
 	void remap_w(offs_t offset, u32 data, u32 mem_mask);
 	void update_overlay();
+	void flash_command();
 	void vblank(int state);
 
 	u32 i2c_r(offs_t offset);
@@ -225,6 +231,10 @@ void tamagotchi_pix_state::draw_sprites(bitmap_rgb32 &bitmap, const rectangle &c
 		u32 const data = base + (u32(tile) * pitch * height);
 		u32 const palette = 0x40054800 + (BIT(attr, 8, 4) * 32);
 
+		// rows of 16 bits are packed with the first one in the upper half of
+		// each 32 bit word
+		u32 const swap = (pitch == 2) ? 2 : 0;
+
 		for (int y = 0; y < height; y++)
 		{
 			int const dy = top + y;
@@ -238,7 +248,8 @@ void tamagotchi_pix_state::draw_sprites(bitmap_rgb32 &bitmap, const rectangle &c
 					continue;
 				int const sx = BIT(attr, 2) ? (width - 1 - x) : x;
 				unsigned const bit = sx * bpp;
-				u8 const pen = (space.read_byte(data + (sy * pitch) + (bit / 8)) >> (bit & 7)) & make_bitmask<unsigned>(bpp);
+				u32 const offset = (sy * pitch) + (bit / 8);
+				u8 const pen = (space.read_byte(data + (offset ^ swap)) >> (bit & 7)) & make_bitmask<unsigned>(bpp);
 				u16 const colour = gfx_reg16(palette + (pen * 2));
 				if (!BIT(colour, 15))
 					bitmap.pix(dy, dx) = rgb_t(pal5bit(colour >> 10), pal5bit(colour >> 5), pal5bit(colour));
@@ -271,9 +282,12 @@ u32 tamagotchi_pix_state::periph_r(u32 address, u32 mem_mask)
 	// low below 2.0V, so report about 2.5V.
 	if (address == 0x4003a008)
 		data = 0x300 << 6;
-	// bit 15 is an active low input (probably a button), report it released
+	// GPIO port 2, bits 0-2: the three buttons
+	if (address == 0x4001a000)
+		data = (data & ~u32(7)) | m_buttons->read();
+	// bit 15: the power button, active low
 	if (address == 0x45000300)
-		data |= 0x00008000;
+		data = (data & ~u32(0x8000)) | m_power->read();
 
 	if (!machine().side_effects_disabled())
 		LOG("%s: read %08x (%08x) = %08x\n", machine().describe_context(), address, mem_mask, data);
@@ -300,9 +314,39 @@ void tamagotchi_pix_state::periph_w(u32 address, u32 data, u32 mem_mask)
 	if (address < 0x40008000 && !(address & 0xfff))
 		m_periph[address] &= ~u32(2);
 
+	if (address == 0x40022004)
+		flash_command();
+
 	// start bit of a transfer to an unknown device, completes immediately
 	if (address == 0x40050054)
 		m_periph[address] &= ~u32(0x8000);
+}
+
+/*
+  SPI flash controller at 0x40022000.  The command bits of the register at +4
+  clear themselves when the command is done:
+   bits 8, 9, 10  erase 64KB, 32KB or 4KB; the address, in 16 bit words from
+                  0x60000000, is in +8 (upper half) and +12 (lower half)
+   bit 11         write the status register
+   bit 14         read the status register into +0x14
+  Bit 1 is a busy flag.  Page programming isn't emulated yet, and the erased
+  state isn't saved.
+*/
+void tamagotchi_pix_state::flash_command()
+{
+	u32 &command = m_periph[0x40022004];
+	for (auto const &[bit, size] : { std::pair<unsigned, u32>(8, 0x10000), std::pair<unsigned, u32>(9, 0x8000), std::pair<unsigned, u32>(10, 0x1000) })
+	{
+		if (BIT(command, bit))
+		{
+			u32 const address = (((m_periph[0x40022008] << 16) | (m_periph[0x4002200c] & 0xffff)) << 1) & (m_flash.bytes() - 1) & ~(size - 1);
+			LOG("%s: flash erase %06x-%06x\n", machine().describe_context(), address, address + size - 1);
+			std::fill_n(&m_flash[address / 4], size / 4, 0xffffffff);
+		}
+	}
+	if (BIT(command, 14))
+		m_periph[0x40022014] = 0; // ready, not protected
+	command &= ~u32(0x4f02);
 }
 
 // 0x4002f000: bit 1 enables the remapping of RAM to 0x10000000, 0x4002f004: RAM address
@@ -573,6 +617,13 @@ void tamagotchi_pix_state::machine_reset()
 }
 
 static INPUT_PORTS_START( tamapix )
+	PORT_START("BUTTONS")
+	PORT_BIT( 0x00000001, IP_ACTIVE_HIGH, IPT_BUTTON1 ) PORT_NAME("A")
+	PORT_BIT( 0x00000002, IP_ACTIVE_HIGH, IPT_BUTTON2 ) PORT_NAME("B")
+	PORT_BIT( 0x00000004, IP_ACTIVE_HIGH, IPT_BUTTON3 ) PORT_NAME("C")
+
+	PORT_START("POWER")
+	PORT_BIT( 0x00008000, IP_ACTIVE_LOW, IPT_OTHER ) PORT_NAME("Power") PORT_CODE(KEYCODE_P)
 INPUT_PORTS_END
 
 void tamagotchi_pix_state::tamapix(machine_config &config)
