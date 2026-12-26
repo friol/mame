@@ -199,6 +199,23 @@ if opt_tool(CPUS, "ARM7") then
 	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/arm7/arm7dasm.h")
 end
 
+---------------------------------------------------
+--- ARM Cortex-M3
+--@src/devices/cpu/cortexm/cortexm3.h,CPUS["CORTEXM3"] = true
+---------------------------------------------------
+
+if CPUS["CORTEXM3"] then
+	files {
+		MAME_DIR .. "src/devices/cpu/cortexm/cortexm3.cpp",
+		MAME_DIR .. "src/devices/cpu/cortexm/cortexm3.h",
+	}
+end
+
+if opt_tool(CPUS, "CORTEXM3") then
+	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/cortexm/cortexm3d.cpp")
+	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/cortexm/cortexm3d.h")
+end
+
 --------------------------------------------------
 -- Advanced Digital Chips SE3208
 --@src/devices/cpu/se3208/se3208.h,CPUS["SE3208"] = true
