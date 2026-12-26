@@ -45011,6 +45011,9 @@ zvenezia
 @source:slicer/slicer.cpp
 slicer
 
+@source:smithcorona/pwp5500.cpp
+pwp5500
+
 @source:snk/bbusters.cpp
 bbusters
 bbustersu
