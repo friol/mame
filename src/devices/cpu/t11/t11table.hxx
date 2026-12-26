@@ -642,7 +642,7 @@ const t11_device::opcode_func t11_device::s_opcode_table[65536 >> 3] =
 	OP(xor_rg),     OP(xor_rgd),    OP(xor_in),     OP(xor_ind),    OP(xor_de),     OP(xor_ded),    OP(xor_ix),     OP(xor_ixd),
 	OP(xor_rg),     OP(xor_rgd),    OP(xor_in),     OP(xor_ind),    OP(xor_de),     OP(xor_ded),    OP(xor_ix),     OP(xor_ixd),
 	/* 0x7a00 */
-	OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),
+	OP(fis),        OP(fis),        OP(fis),        OP(fis),        OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),
 	OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),
 	OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),
 	OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),    OP(illegal),

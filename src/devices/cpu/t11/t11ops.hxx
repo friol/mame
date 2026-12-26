@@ -563,6 +563,90 @@ void t11_device::illegal(uint16_t op)
 	trap_to(T11_ILLINST);
 }
 
+// floating point instruction set.  R points to the second operand followed by
+// the first, which receives the result; each is two words, high word first:
+// sign, excess 128 exponent and the fraction of a normalised 24-bit mantissa.
+void t11_device::fis(uint16_t op)
+{
+	CHECK_IS(IS_FIS);
+	m_icount -= 120; // FIXME: icount is fake
+
+	const int reg = op & 7;
+	const uint16_t addr = REGW(reg);
+
+	const auto unpack = [] (uint32_t bits)
+	{
+		const int exponent = BIT(bits, 23, 8);
+		if (!exponent)
+			return 0.0;
+		const double value = std::ldexp(double((bits & 0x7fffff) | 0x800000), exponent - 128 - 24);
+		return BIT(bits, 31) ? -value : value;
+	};
+	const uint32_t b_high = RWORD(addr);
+	const uint32_t b_low = RWORD(uint16_t(addr + 2));
+	const uint32_t a_high = RWORD(uint16_t(addr + 4));
+	const uint32_t a_low = RWORD(uint16_t(addr + 6));
+	const double b = unpack((b_high << 16) | b_low);
+	const double a = unpack((a_high << 16) | a_low);
+
+	CLR_NZVC;
+
+	double value = 0.0;
+	switch (BIT(op, 3, 2))
+	{
+	case 0: value = a + b; break;
+	case 1: value = a - b; break;
+	case 2: value = a * b; break;
+	case 3:
+		if (b == 0.0)
+		{
+			SET_N; SET_V; SET_C;
+			trap_to(T11_FIS);
+			return;
+		}
+		value = a / b;
+		break;
+	}
+
+	uint32_t result = 0;
+	if (value != 0.0)
+	{
+		int exponent;
+		uint32_t mantissa = uint32_t(std::frexp(std::fabs(value), &exponent) * 0x1000000 + 0.5);
+		if (mantissa == 0x1000000)
+		{
+			mantissa >>= 1;
+			exponent++;
+		}
+		exponent += 128;
+
+		// operands and register are left alone on overflow and underflow
+		if ((exponent > 255) || (exponent < 1))
+		{
+			SET_V;
+			if (exponent < 1)
+				SET_N;
+			trap_to(T11_FIS);
+			return;
+		}
+
+		result = (uint32_t(exponent) << 23) | (mantissa & 0x7fffff);
+		if (value < 0.0)
+		{
+			result |= 0x80000000;
+			SET_N;
+		}
+	}
+	else
+	{
+		SET_Z;
+	}
+
+	WWORD(uint16_t(addr + 4), result >> 16);
+	WWORD(uint16_t(addr + 6), result & 0xffff);
+	REGW(reg) = addr + 4;
+}
+
 void t11_device::illegal4(uint16_t op)
 {
 	m_icount -= 48;

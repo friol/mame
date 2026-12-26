@@ -58,6 +58,7 @@ protected:
 		T11_PWRFAIL     = 024,  // Power fail vector
 		T11_EMT         = 030,  // EMT instruction vector
 		T11_TRAP        = 034,  // TRAP instruction vector
+		T11_FIS         = 0244, // floating point exception vector
 		// K1801 vectors
 		VM1_EVNT        = 0100, // EVNT pin vector
 		VM1_IRQ3        = 0270, // IRQ3 pin vector
@@ -88,6 +89,8 @@ protected:
 		// K1801 command set extensions
 		IS_VM1      = 1 << 5,   // START, STEP
 		IS_VM2      = 1 << 6,   // same plus RSEL, MxUS, RCPx, WCPx
+		// options
+		IS_FIS      = 1 << 7,   // FADD, FSUB, FMUL, FDIV (LSI-11 KEV11)
 	};
 
 	t11_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock);
@@ -715,6 +718,8 @@ protected:
 	void div_ded(uint16_t op);
 	void div_ix(uint16_t op);
 	void div_ixd(uint16_t op);
+	void fis(uint16_t op);
+
 	void xor_rg(uint16_t op);
 	void xor_rgd(uint16_t op);
 	void xor_in(uint16_t op);
@@ -1243,6 +1248,9 @@ class lsi11_device : public t11_device, public z80_daisy_chain_interface
 public:
 	// construction/destruction
 	lsi11_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+
+	// configuration helpers
+	void set_fis() { c_insn_set |= IS_FIS; } // KEV11 floating point option
 
 protected:
 	virtual void t11_check_irqs() override;
