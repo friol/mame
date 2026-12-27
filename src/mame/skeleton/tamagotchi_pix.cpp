@@ -39,11 +39,15 @@ Memory map and hardware as used by the tamapix firmware:
 18000000  RAM
 20000000  RAM
 30000000  PSRAM, 8MB
-40000000  8 timers, 0x1000 apart
+40000000  8 timers, 0x1000 apart; the buzzer is on timer 6
 40008000  watchdog (probably)
+40010000  I2C (GC0308 camera sensor at address 0x21)
 40011000  I2C (PCF8563 compatible clock at address 0x51)
 40018000  GPIO ports, 0x1000 apart; the three buttons are bits 0-2 of port 2
+40020000  DMA channels 0 and 1, memory to memory
 40022000  SPI flash controller
+40025000  camera interface, interrupt 11 (line) and 10 (end of frame)
+40026000  scaler and YUV to RGB converter, interrupts 50 (input) and 51 (output)
 4003a000  ADC, interrupt 9 (battery level)
 40040000  PSRAM controller (probably)
 40050000  graphics unit, frame interrupt is interrupt 4
@@ -52,9 +56,11 @@ Memory map and hardware as used by the tamapix firmware:
 60000000  SPI flash
 
 Status: FreeRTOS and the application start, the LCD is initialised and the
-application reaches its frame loop.  Only the sprites of the graphics unit are
-drawn, from what has been worked out so far.  The ADC always reports a charged
-battery.  The buttons work.  There are no timers, flash programming or sound.  Other registers return
+application reaches its frame loop.  Only the sprites and the bitmap layers of
+the graphics unit are drawn, from what has been worked out so far.  The ADC always reports a charged
+battery.  The buttons work.  The camera sees the picture loaded with -picture,
+or colour bars if there is none.  The buzzer works.
+There are no other timers and no flash programming.  Other registers return
 the last value written (enable VERBOSE to log the accesses).
 
 *******************************************************************************/
@@ -64,14 +70,19 @@ the last value written (enable VERBOSE to log the accesses).
 #include "cpu/cortexm/cortexm3.h"
 #include "video/st7735_lcdc.h"
 
+#include "imagedev/picture.h"
+
 #include "bus/generic/slot.h"
 #include "bus/generic/carts.h"
+
+#include "sound/spkrdev.h"
 
 #include "screen.h"
 #include "softlist_dev.h"
 #include "speaker.h"
 
 
+#include <algorithm>
 #include <map>
 
 #define VERBOSE (0)
@@ -87,6 +98,8 @@ public:
 		, m_maincpu(*this, "maincpu")
 		, m_screen(*this, "screen")
 		, m_lcdc(*this, "lcdc")
+		, m_picture(*this, "camera")
+		, m_buzzer(*this, "buzzer")
 		, m_buttons(*this, "BUTTONS")
 		, m_power(*this, "POWER")
 		, m_flash(*this, "maincpu")
@@ -106,6 +119,8 @@ private:
 	required_device<cortexm3_device> m_maincpu;
 	required_device<screen_device> m_screen;
 	required_device<st7735_lcdc_device> m_lcdc;
+	required_device<picture_image_device> m_picture;
+	required_device<speaker_sound_device> m_buzzer;
 	required_ioport m_buttons;
 	required_ioport m_power;
 	required_region_ptr<u32> m_flash;
@@ -118,16 +133,31 @@ private:
 	u32 m_remap_base;
 	u32 m_remap_control;
 
-	u32 m_i2c_ctrl;
-	u8 m_i2c_event;
-	u8 m_i2c_data;
-	u8 m_i2c_phase;
-	u8 m_rtc_address;
+	// 0: camera sensor, 1: clock
+	u32 m_i2c_ctrl[2];
+	u8 m_i2c_event[2];
+	u8 m_i2c_data[2];
+	u8 m_i2c_phase[2];
+	u8 m_i2c_address[2]; // register address in the device
 	u8 m_rtc_regs[16];
+	u8 m_sensor_regs[2][256];
+	u8 m_sensor_page;
+
+	emu_timer *m_buzzer_timer;
+	u8 m_buzzer_level;
+
+	emu_timer *m_camera_timer;
+	u32 m_camera_line;
+	u32 m_camera_dest;
+
+	std::unique_ptr<u16[]> m_scaler_buffer;
+	u32 m_scaler_in_lines;
+	u32 m_scaler_out_lines;
 
 	u32 m_lcd_regs[6];
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
+	void draw_bitmap(bitmap_rgb32 &bitmap, const rectangle &cliprect, unsigned layer);
 	void draw_sprites(bitmap_rgb32 &bitmap, const rectangle &cliprect);
 	u16 gfx_reg16(u32 address) const;
 
@@ -140,9 +170,21 @@ private:
 	void flash_command();
 	void vblank(int state);
 
-	u32 i2c_r(offs_t offset);
-	void i2c_w(offs_t offset, u32 data, u32 mem_mask);
+	template <unsigned Bus> u32 i2c_r(offs_t offset);
+	template <unsigned Bus> void i2c_w(offs_t offset, u32 data, u32 mem_mask);
 	void rtc_latch_time();
+	u8 sensor_r(u8 address);
+	void sensor_w(u8 address, u8 data);
+
+	void pulse_irq(int line);
+	void buzzer_control();
+	TIMER_CALLBACK_MEMBER(buzzer_edge);
+	void dma_copy(u32 base);
+	void camera_control();
+	rgb_t camera_pixel(unsigned x, unsigned y, unsigned width, unsigned height);
+	TIMER_CALLBACK_MEMBER(camera_line);
+	void scaler_input();
+	void scaler_output();
 
 	u32 lcd_r(offs_t offset);
 	void lcd_w(offs_t offset, u32 data, u32 mem_mask);
@@ -174,6 +216,8 @@ uint32_t tamagotchi_pix_state::screen_update(screen_device &screen, bitmap_rgb32
 		return m_lcdc->render_to_bitmap(screen, bitmap, cliprect);
 
 	bitmap.fill(rgb_t::black(), cliprect);
+	draw_bitmap(bitmap, cliprect, 0);
+	draw_bitmap(bitmap, cliprect, 1);
 	draw_sprites(bitmap, cliprect);
 	return 0;
 }
@@ -183,6 +227,42 @@ u16 tamagotchi_pix_state::gfx_reg16(u32 address) const
 {
 	auto const found = m_periph.find(address & ~u32(3));
 	return (found != m_periph.end()) ? u16(found->second >> (BIT(address, 1) * 16)) : 0;
+}
+
+/*
+  Two background layers, enabled by bits 0 and 1 of 0x40050000.  Registers of
+  the first one, those of the second are 0x24 higher:
+   +0x10  control, bit 3 selects a bitmap instead of tiles
+   +0x14  table with bits 0-15 of the address of each line
+   +0x18  table with bits 16-23 of the address of each line, in bytes
+   +0x24  bits 8-15: bits 24-31 of the address
+  The table addresses count in 16 bit words from offset 0x1000.  Bitmaps are
+  RGB 565.  The firmware uses one for the picture of the camera.  Tiles,
+  scrolling and blending aren't emulated.
+*/
+void tamagotchi_pix_state::draw_bitmap(bitmap_rgb32 &bitmap, const rectangle &cliprect, unsigned layer)
+{
+	u32 const regs = 0x40050000 + (layer * 0x24);
+	if (!BIT(gfx_reg16(0x40050000), layer) || !BIT(gfx_reg16(regs + 0x10), 3))
+		return;
+
+	auto const table = [this] (u32 reg) { return 0x40051000 + (((gfx_reg16(reg) - 0x1000) & 0x7fff) * 2); };
+	u32 const low = table(regs + 0x14);
+	u32 const high = table(regs + 0x18);
+	u32 const base = u32(gfx_reg16(regs + 0x24) & 0xff00) << 16;
+
+	address_space &space = m_maincpu->space(AS_PROGRAM);
+	for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
+	{
+		u32 const line = y - m_screen->visible_area().top();
+		u32 const bank = BIT(gfx_reg16(high + (line & ~u32(1))), BIT(line, 0) * 8, 8);
+		u32 const address = base | (bank << 16) | gfx_reg16(low + (line * 2));
+		for (int x = cliprect.left(); x <= cliprect.right(); x++)
+		{
+			u16 const colour = space.read_word(address + ((x - m_screen->visible_area().left()) * 2));
+			bitmap.pix(y, x) = rgb_t(pal5bit(colour >> 11), pal6bit(colour >> 5), pal5bit(colour));
+		}
+	}
 }
 
 /*
@@ -198,8 +278,8 @@ u16 tamagotchi_pix_state::gfx_reg16(u32 address) const
       bit 15: enable
   Tile data starts at the address in 0x4005004c, the tile number counts in
   units of the sprite's own size.  Palette entries with bit 15 set are taken to
-  be transparent.  Rotation and scaling (matrices at 0x40057000), background
-  layers and the other attribute bits aren't emulated.
+  be transparent.  Rotation and scaling (matrices at 0x40057000) and the other
+  attribute bits aren't emulated.
 */
 void tamagotchi_pix_state::draw_sprites(bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
@@ -285,7 +365,7 @@ u32 tamagotchi_pix_state::periph_r(u32 address, u32 mem_mask)
 	// GPIO port 2, bits 0-2: the three buttons
 	if (address == 0x4001a000)
 		data = (data & ~u32(7)) | m_buttons->read();
-	// bit 15: the power button, active low
+	// bit 15: the power button, active low, which also takes photos
 	if (address == 0x45000300)
 		data = (data & ~u32(0x8000)) | m_power->read();
 
@@ -314,8 +394,36 @@ void tamagotchi_pix_state::periph_w(u32 address, u32 data, u32 mem_mask)
 	if (address < 0x40008000 && !(address & 0xfff))
 		m_periph[address] &= ~u32(2);
 
-	if (address == 0x40022004)
+	switch (address)
+	{
+	case 0x40006000:
+	case 0x40006034:
+		buzzer_control();
+		break;
+	case 0x40020008:
+	case 0x40020018:
+		dma_copy(address - 8);
+		break;
+	case 0x40022004:
 		flash_command();
+		break;
+	case 0x40025000:
+		camera_control();
+		break;
+	case 0x40025004:
+		m_camera_dest = m_periph[address];
+		break;
+	case 0x40026000:
+		if (!BIT(m_periph[address], 15))
+			m_scaler_in_lines = m_scaler_out_lines = 0;
+		break;
+	case 0x40026108:
+		scaler_input();
+		break;
+	case 0x40026118:
+		scaler_output();
+		break;
+	}
 
 	// start bit of a transfer to an unknown device, completes immediately
 	if (address == 0x40050054)
@@ -367,8 +475,9 @@ void tamagotchi_pix_state::update_overlay()
 	m_overlay->set_base(reinterpret_cast<u8 *>(m_sysram.target()) + offset);
 }
 
-// I2C controller: 0 = control, 1 = status, 2 = write data, 3 = read data
-// The only device addressed is at 0x51, a PCF8563 compatible clock.
+// I2C controllers: 0 = control, 1 = status, 2 = write data, 3 = read data
+// The only devices addressed are a GC0308 camera sensor at 0x21 on the first
+// one and a PCF8563 compatible clock at 0x51 on the second one.
 enum : u8 { I2C_IDLE, I2C_ADDRESS, I2C_REGISTER, I2C_WRITE, I2C_READ };
 
 void tamagotchi_pix_state::rtc_latch_time()
@@ -386,72 +495,308 @@ void tamagotchi_pix_state::rtc_latch_time()
 	m_rtc_regs[8] = bcd(time.local_time.year % 100);
 }
 
+// GC0308 camera sensor: only the identification and the register pages matter,
+// the picture settings have no effect
+u8 tamagotchi_pix_state::sensor_r(u8 address)
+{
+	if (address == 0xfe)
+		return m_sensor_page;
+	if (address == 0x00 && !m_sensor_page)
+		return 0x9b; // chip ID
+	return m_sensor_regs[m_sensor_page][address];
+}
+
+void tamagotchi_pix_state::sensor_w(u8 address, u8 data)
+{
+	if (address == 0xfe)
+		m_sensor_page = data & 1;
+	else
+		m_sensor_regs[m_sensor_page][address] = data;
+}
+
+void tamagotchi_pix_state::pulse_irq(int line)
+{
+	m_maincpu->set_input_line(line, ASSERT_LINE);
+	m_maincpu->set_input_line(line, CLEAR_LINE);
+}
+
+/*
+  The buzzer is driven by timer 6 in PWM mode, clocked at the CPU clock:
+   +0     bit 0 runs the timer, bit 1 resets it
+   +0x1c  match register 1, start of the pulse
+   +0x24  match register 3, period
+   +0x34  bit 1 enables PWM output 1
+  The firmware changes the width of the pulse to set the volume.
+*/
+void tamagotchi_pix_state::buzzer_control()
+{
+	if (!BIT(m_periph[0x40006000], 0) || !BIT(m_periph[0x40006034], 1))
+	{
+		m_buzzer_timer->adjust(attotime::never);
+		m_buzzer_level = 0;
+		m_buzzer->level_w(0);
+	}
+	else if (m_buzzer_timer->expire().is_never() && m_periph[0x4000601c] && m_periph[0x4000601c] < m_periph[0x40006024])
+		m_buzzer_timer->adjust(m_maincpu->clocks_to_attotime(m_periph[0x4000601c]));
+}
+
+TIMER_CALLBACK_MEMBER(tamagotchi_pix_state::buzzer_edge)
+{
+	u32 const match = m_periph[0x4000601c];
+	u32 const period = m_periph[0x40006024];
+	m_buzzer_level ^= 1;
+	m_buzzer->level_w(m_buzzer_level);
+	if (match && match < period)
+		m_buzzer_timer->adjust(m_maincpu->clocks_to_attotime(m_buzzer_level ? (period - match) : match));
+}
+
+/*
+  DMA channels have four registers: 0 = destination, 1 = length in bytes,
+  2 = control (bit 0: start and busy), 3 = source.  Most peripherals have
+  their own channels, at offset 0x100 or 0x110.  The two at 0x40020000 copy
+  memory, assumed to complete immediately.
+*/
+void tamagotchi_pix_state::dma_copy(u32 base)
+{
+	if (!BIT(m_periph[base + 8], 0))
+		return;
+
+	address_space &space = m_maincpu->space(AS_PROGRAM);
+	u32 const dest = m_periph[base];
+	u32 const source = m_periph[base + 12];
+	u32 const length = m_periph[base + 4];
+	for (u32 i = 0; i < length; i++)
+		space.write_byte(dest + i, space.read_byte(source + i));
+	m_periph[base + 8] &= ~u32(1);
+}
+
+/*
+  Camera interface at 0x40025000:
+   +0     bit 15 enables it
+   +4     destination; the firmware gives a new one every 8 lines
+   +0x10  width in pixels
+   +0x110 DMA channel, its length is that of a whole frame
+  The data is YUV 4:2:2 in the order Y U Y V, which is what the firmware selects
+  in the sensor.  Interrupt 11 is taken to be raised after every line, as its
+  handler counts to 8, and interrupt 10 after the last one.  The frame rate is
+  a guess.
+*/
+void tamagotchi_pix_state::camera_control()
+{
+	if (!BIT(m_periph[0x40025000], 15))
+		m_camera_timer->adjust(attotime::never);
+	else if (m_camera_timer->expire().is_never())
+	{
+		m_camera_line = 0;
+		attotime const period = attotime::from_hz(15 * 300);
+		m_camera_timer->adjust(period, 0, period);
+	}
+}
+
+rgb_t tamagotchi_pix_state::camera_pixel(unsigned x, unsigned y, unsigned width, unsigned height)
+{
+	bitmap_argb32 const &picture = m_picture->get_bitmap();
+	if (!picture.valid())
+	{
+		unsigned const bar = 7 - (x * 8 / width);
+		u8 const level = 255 - (y * 128 / height);
+		return rgb_t(BIT(bar, 1) ? level : 0, BIT(bar, 2) ? level : 0, BIT(bar, 0) ? level : 0);
+	}
+
+	// fill the frame, cutting off what doesn't fit
+	u64 const pw = picture.width();
+	u64 const ph = picture.height();
+	bool const wide = (pw * height) > (ph * width);
+	u64 const cw = wide ? std::max<u64>(ph * width / height, 1) : pw;
+	u64 const ch = wide ? ph : std::max<u64>(pw * height / width, 1);
+	return picture.pix(((ph - ch) / 2) + (y * ch / height), ((pw - cw) / 2) + (x * cw / width));
+}
+
+TIMER_CALLBACK_MEMBER(tamagotchi_pix_state::camera_line)
+{
+	unsigned const width = m_periph[0x40025010] & 0xffff;
+	unsigned const height = width ? (m_periph[0x40025114] / (width * 2)) : 0;
+	if (!height || !BIT(m_periph[0x40025118], 0))
+		return;
+
+	if (m_camera_line < height)
+	{
+		address_space &space = m_maincpu->space(AS_PROGRAM);
+		for (unsigned x = 0; x < width; x += 2)
+		{
+			rgb_t const c0 = camera_pixel(x, m_camera_line, width, height);
+			rgb_t const c1 = camera_pixel(x + 1, m_camera_line, width, height);
+			auto const luma = [] (rgb_t c) { return ((c.r() * 77) + (c.g() * 150) + (c.b() * 29)) >> 8; };
+			int const r = (c0.r() + c1.r()) / 2;
+			int const g = (c0.g() + c1.g()) / 2;
+			int const b = (c0.b() + c1.b()) / 2;
+			u8 const u = std::clamp((((r * -43) - (g * 85) + (b * 128)) >> 8) + 128, 0, 255);
+			u8 const v = std::clamp((((r * 128) - (g * 107) - (b * 21)) >> 8) + 128, 0, 255);
+			space.write_dword(m_camera_dest + (x * 2), luma(c0) | (u << 8) | (luma(c1) << 16) | (u32(v) << 24));
+		}
+		m_camera_dest += width * 2;
+		m_camera_line++;
+		pulse_irq(11);
+	}
+	else if (++m_camera_line >= std::max(300U, height + 2))
+	{
+		m_camera_line = 0;
+		m_periph[0x40025118] &= ~u32(1); // the handler starts it again
+		pulse_irq(10);
+	}
+}
+
+/*
+  Scaler and converter at 0x40026000, as used for the camera:
+   +0          bit 15 enables it
+   +0x18/0x1c  source address, lower and upper half
+   +0x28       source width
+   +0x2c/0x30  output size
+   +0x48/0x4c  horizontal and vertical step, 128 is 1:1
+   +0x54       source height
+   +0x100      DMA channel for the input
+   +0x110      DMA channel for the output, RGB 565
+  Both sides work on 8 lines at a time.  The output waits until enough lines
+  have been fed in.
+*/
+static constexpr unsigned SCALER_WIDTH = 640;
+static constexpr unsigned SCALER_HEIGHT = 480;
+
+void tamagotchi_pix_state::scaler_input()
+{
+	if (!BIT(m_periph[0x40026108], 0))
+		return;
+
+	address_space &space = m_maincpu->space(AS_PROGRAM);
+	unsigned const width = m_periph[0x40026028] & ~u32(1);
+	u32 source = (m_periph[0x4002601c] << 16) | (m_periph[0x40026018] & 0xffff);
+	u32 const lines = width ? (m_periph[0x40026104] / (width * 2)) : 0;
+	for (u32 i = 0; i < lines && m_scaler_in_lines < SCALER_HEIGHT; i++)
+	{
+		u16 *const dest = &m_scaler_buffer[m_scaler_in_lines++ * SCALER_WIDTH];
+		for (unsigned x = 0; x < std::min(width, SCALER_WIDTH); x += 2)
+		{
+			u32 const data = space.read_dword(source + (x * 2));
+			int const u = int(BIT(data, 8, 8)) - 128;
+			int const v = int(BIT(data, 24, 8)) - 128;
+			for (unsigned n = 0; n < 2; n++)
+			{
+				int const y = BIT(data, n * 16, 8);
+				u8 const r = std::clamp(y + ((v * 359) >> 8), 0, 255);
+				u8 const g = std::clamp(y - (((u * 88) + (v * 183)) >> 8), 0, 255);
+				u8 const b = std::clamp(y + ((u * 454) >> 8), 0, 255);
+				dest[x + n] = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+			}
+		}
+		source += width * 2;
+	}
+
+	m_periph[0x40026108] &= ~u32(1);
+	pulse_irq(50);
+	scaler_output();
+}
+
+void tamagotchi_pix_state::scaler_output()
+{
+	if (!BIT(m_periph[0x40026118], 0))
+		return;
+
+	unsigned const width = m_periph[0x4002602c];
+	u32 const lines = width ? (m_periph[0x40026114] / (width * 2)) : 0;
+	auto const source_line = [this] (u32 line) { return u32((u64(line) * m_periph[0x4002604c]) >> 7); };
+	if (lines && source_line(m_scaler_out_lines + lines - 1) >= m_scaler_in_lines)
+		return;
+
+	address_space &space = m_maincpu->space(AS_PROGRAM);
+	u32 dest = m_periph[0x40026110];
+	for (u32 i = 0; i < lines; i++)
+	{
+		u16 const *const source = &m_scaler_buffer[source_line(m_scaler_out_lines++) * SCALER_WIDTH];
+		for (unsigned x = 0; x < width; x++, dest += 2)
+			space.write_word(dest, source[std::min<u32>((x * m_periph[0x40026048]) >> 7, SCALER_WIDTH - 1)]);
+	}
+
+	m_periph[0x40026118] &= ~u32(1);
+	pulse_irq(51);
+}
+
+template <unsigned Bus>
 u32 tamagotchi_pix_state::i2c_r(offs_t offset)
 {
 	switch (offset)
 	{
-	case 0: return m_i2c_ctrl;
-	case 1: return 0x30 | m_i2c_event; // bits 4-5: bus lines high
-	case 3: return m_i2c_data;
+	case 0: return m_i2c_ctrl[Bus];
+	case 1: return 0x30 | m_i2c_event[Bus]; // bits 4-5: bus lines high
+	case 3: return m_i2c_data[Bus];
 	default: return 0;
 	}
 }
 
+template <unsigned Bus>
 void tamagotchi_pix_state::i2c_w(offs_t offset, u32 data, u32 mem_mask)
 {
 	// events: bit 0 = byte received, bit 1 = acknowledged, bit 2 = not acknowledged
 	if (offset == 0)
 	{
-		COMBINE_DATA(&m_i2c_ctrl);
-		if (m_i2c_ctrl & 0x20) // start
+		COMBINE_DATA(&m_i2c_ctrl[Bus]);
+		if (m_i2c_ctrl[Bus] & 0x20) // start
 		{
-			m_i2c_phase = I2C_ADDRESS;
-			m_i2c_event = 0;
+			m_i2c_phase[Bus] = I2C_ADDRESS;
+			m_i2c_event[Bus] = 0;
 		}
-		if (m_i2c_ctrl & 0x06) // receive a byte (bit 2: acknowledge, bit 1: don't)
+		if (m_i2c_ctrl[Bus] & 0x06) // receive a byte (bit 2: acknowledge, bit 1: don't)
 		{
-			m_i2c_data = (m_i2c_phase == I2C_READ) ? m_rtc_regs[m_rtc_address++ & 0x0f] : 0xff;
-			m_i2c_event = 0x01;
+			if (m_i2c_phase[Bus] != I2C_READ)
+				m_i2c_data[Bus] = 0xff;
+			else if (Bus)
+				m_i2c_data[Bus] = m_rtc_regs[m_i2c_address[Bus]++ & 0x0f];
+			else
+				m_i2c_data[Bus] = sensor_r(m_i2c_address[Bus]++);
+			m_i2c_event[Bus] = 0x01;
 		}
-		if (m_i2c_ctrl & 0x10) // stop
+		if (m_i2c_ctrl[Bus] & 0x10) // stop
 		{
-			m_i2c_phase = I2C_IDLE;
-			m_i2c_event = 0;
+			m_i2c_phase[Bus] = I2C_IDLE;
+			m_i2c_event[Bus] = 0;
 		}
-		m_i2c_ctrl &= ~u32(0x36); // the command bits clear themselves
+		m_i2c_ctrl[Bus] &= ~u32(0x36); // the command bits clear themselves
 	}
 	else if (offset == 2)
 	{
-		m_i2c_event = 0x02;
-		switch (m_i2c_phase)
+		m_i2c_event[Bus] = 0x02;
+		switch (m_i2c_phase[Bus])
 		{
 		case I2C_ADDRESS:
-			if ((u8(data) >> 1) != 0x51)
+			if ((u8(data) >> 1) != (Bus ? 0x51 : 0x21))
 			{
-				m_i2c_phase = I2C_IDLE;
-				m_i2c_event = 0x04;
+				m_i2c_phase[Bus] = I2C_IDLE;
+				m_i2c_event[Bus] = 0x04;
 			}
 			else if (BIT(data, 0))
 			{
-				rtc_latch_time();
-				m_i2c_phase = I2C_READ;
+				if (Bus)
+					rtc_latch_time();
+				m_i2c_phase[Bus] = I2C_READ;
 			}
 			else
-				m_i2c_phase = I2C_REGISTER;
+				m_i2c_phase[Bus] = I2C_REGISTER;
 			break;
 
 		case I2C_REGISTER:
-			m_rtc_address = data & 0x0f;
-			m_i2c_phase = I2C_WRITE;
+			m_i2c_address[Bus] = data;
+			m_i2c_phase[Bus] = I2C_WRITE;
 			break;
 
 		case I2C_WRITE:
 			// the time registers are overwritten by the host time on the next read
-			m_rtc_regs[m_rtc_address++ & 0x0f] = data;
+			if (Bus)
+				m_rtc_regs[m_i2c_address[Bus]++ & 0x0f] = data;
+			else
+				sensor_w(m_i2c_address[Bus]++, data);
 			break;
 
 		default:
-			m_i2c_event = 0x04;
+			m_i2c_event[Bus] = 0x04;
 			break;
 		}
 	}
@@ -519,8 +864,7 @@ void tamagotchi_pix_state::vblank(int state)
 	// real conversion rate is unknown
 	if (state && BIT(m_periph[0x4003a004], 0))
 	{
-		m_maincpu->set_input_line(9, ASSERT_LINE);
-		m_maincpu->set_input_line(9, CLEAR_LINE);
+		pulse_irq(9);
 	}
 
 	if (state && BIT(m_periph[0x400500b0], 1))
@@ -544,7 +888,8 @@ void tamagotchi_pix_state::mem_map(address_map &map)
 	map(0x40000000, 0x400fffff).lrw32(
 			NAME([this] (offs_t offset, u32 mem_mask) { return periph_r(0x40000000 + (offset << 2), mem_mask); }),
 			NAME([this] (offs_t offset, u32 data, u32 mem_mask) { periph_w(0x40000000 + (offset << 2), data, mem_mask); }));
-	map(0x40011000, 0x4001100f).rw(FUNC(tamagotchi_pix_state::i2c_r), FUNC(tamagotchi_pix_state::i2c_w));
+	map(0x40010000, 0x4001000f).rw(FUNC(tamagotchi_pix_state::i2c_r<0>), FUNC(tamagotchi_pix_state::i2c_w<0>));
+	map(0x40011000, 0x4001100f).rw(FUNC(tamagotchi_pix_state::i2c_r<1>), FUNC(tamagotchi_pix_state::i2c_w<1>));
 	map(0x400500c0, 0x400500d7).rw(FUNC(tamagotchi_pix_state::lcd_r), FUNC(tamagotchi_pix_state::lcd_w));
 	map(0x4002f000, 0x4002f007).w(FUNC(tamagotchi_pix_state::remap_w));
 	map(0x45000000, 0x45ffffff).lrw32(
@@ -569,6 +914,10 @@ void tamagotchi_pix_state::machine_start()
 	// 0x08001490: used by the error handler, report failure
 	m_bootrom[0x1490 / 4] = 0x47702001; // movs r0,#1; bx lr
 
+	m_buzzer_timer = timer_alloc(FUNC(tamagotchi_pix_state::buzzer_edge), this);
+	m_camera_timer = timer_alloc(FUNC(tamagotchi_pix_state::camera_line), this);
+	m_scaler_buffer = make_unique_clear<u16[]>(SCALER_WIDTH * SCALER_HEIGHT);
+
 	m_remap_base = m_remap_control = 0;
 	save_item(NAME(m_remap_base));
 	save_item(NAME(m_remap_control));
@@ -576,8 +925,16 @@ void tamagotchi_pix_state::machine_start()
 	save_item(NAME(m_i2c_event));
 	save_item(NAME(m_i2c_data));
 	save_item(NAME(m_i2c_phase));
-	save_item(NAME(m_rtc_address));
+	save_item(NAME(m_i2c_address));
 	save_item(NAME(m_rtc_regs));
+	save_item(NAME(m_sensor_regs));
+	save_item(NAME(m_sensor_page));
+	save_item(NAME(m_buzzer_level));
+	save_item(NAME(m_camera_line));
+	save_item(NAME(m_camera_dest));
+	save_pointer(NAME(m_scaler_buffer), SCALER_WIDTH * SCALER_HEIGHT);
+	save_item(NAME(m_scaler_in_lines));
+	save_item(NAME(m_scaler_out_lines));
 	save_item(NAME(m_lcd_regs));
 	std::fill(std::begin(m_rtc_regs), std::end(m_rtc_regs), 0);
 	machine().save().register_postload(save_prepost_delegate(FUNC(tamagotchi_pix_state::update_overlay), this));
@@ -588,9 +945,19 @@ void tamagotchi_pix_state::machine_reset()
 {
 	m_periph.clear();
 	std::fill(std::begin(m_lcd_regs), std::end(m_lcd_regs), 0);
-	m_i2c_ctrl = 0;
-	m_i2c_event = m_i2c_data = m_rtc_address = 0;
-	m_i2c_phase = I2C_IDLE;
+	std::fill(std::begin(m_i2c_ctrl), std::end(m_i2c_ctrl), 0);
+	std::fill(std::begin(m_i2c_event), std::end(m_i2c_event), 0);
+	std::fill(std::begin(m_i2c_data), std::end(m_i2c_data), 0);
+	std::fill(std::begin(m_i2c_address), std::end(m_i2c_address), 0);
+	std::fill(std::begin(m_i2c_phase), std::end(m_i2c_phase), I2C_IDLE);
+	for (auto &page : m_sensor_regs)
+		std::fill(std::begin(page), std::end(page), 0);
+	m_sensor_page = 0;
+	m_buzzer_timer->adjust(attotime::never);
+	m_buzzer_level = 0;
+	m_camera_timer->adjust(attotime::never);
+	m_camera_line = m_camera_dest = 0;
+	m_scaler_in_lines = m_scaler_out_lines = 0;
 	// guess: the startup code only loads the application if 0x45000000 or
 	// 0x4500000c is non-zero (meaning unknown)
 	m_periph[0x45000000] = 1;
@@ -623,7 +990,7 @@ static INPUT_PORTS_START( tamapix )
 	PORT_BIT( 0x00000004, IP_ACTIVE_HIGH, IPT_BUTTON3 ) PORT_NAME("C")
 
 	PORT_START("POWER")
-	PORT_BIT( 0x00008000, IP_ACTIVE_LOW, IPT_OTHER ) PORT_NAME("Power") PORT_CODE(KEYCODE_P)
+	PORT_BIT( 0x00008000, IP_ACTIVE_LOW, IPT_OTHER ) PORT_NAME("Power / Camera Shutter") PORT_CODE(KEYCODE_P)
 INPUT_PORTS_END
 
 void tamagotchi_pix_state::tamapix(machine_config &config)
@@ -640,7 +1007,10 @@ void tamagotchi_pix_state::tamapix(machine_config &config)
 
 	ST7735(config, m_lcdc);
 
+	IMAGE_PICTURE(config, m_picture);
+
 	SPEAKER(config, "mono").front_center();
+	SPEAKER_SOUND(config, m_buzzer).add_route(ALL_OUTPUTS, "mono", 0.50);
 }
 
 DEVICE_IMAGE_LOAD_MEMBER(precur2w_state::cart_load)
@@ -684,7 +1054,7 @@ ROM_END
 
 } // anonymous namespace
 
-CONS( 2020, tamapix,       0,              0,      tamapix,  tamapix, tamagotchi_pix_state, empty_init, "Bandai", "Tamagotchi Pix", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
+CONS( 2020, tamapix,       0,              0,      tamapix,  tamapix, tamagotchi_pix_state, empty_init, "Bandai", "Tamagotchi Pix", MACHINE_NOT_WORKING )
 
 // デリシャスパーティ プリキュア ハートキュアウォッチ＆ハートフルーツペンダントカバースペシャルセット
 // "Muscat A 2022 01 15" on PCB
