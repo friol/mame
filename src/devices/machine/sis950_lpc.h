@@ -69,6 +69,8 @@ public:
 	void pc_iirqb_w(int state);
 
 protected:
+	sis950_lpc_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock);
+
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
@@ -83,10 +85,10 @@ protected:
 
 	template <unsigned N> void memory_map(address_map &map) ATTR_COLD;
 	void io_map(address_map &map) ATTR_COLD;
+	void keybc_map(address_map &map) ATTR_COLD;
 
 	virtual bool map_first() const override { return true; }
 
-private:
 	required_device<cpu_device> m_host_cpu;
 	required_device<intelfsh8_device> m_flash_rom;
 	required_device<pic8259_device> m_pic_master;
@@ -94,12 +96,12 @@ private:
 	required_device<am9517a_device> m_dmac_master;
 	required_device<am9517a_device> m_dmac_slave;
 	required_device<pit8254_device> m_pit;
-	required_device<ps2_keyboard_controller_device> m_keybc;
+	optional_device<ps2_keyboard_controller_device> m_keybc;
 	required_device<isa16_device> m_isabus;
 	required_device<speaker_sound_device> m_speaker;
 	required_device<ds12885ext_device> m_rtc;
-	required_device<pc_kbdc_device> m_ps2_con;
-	required_device<pc_kbdc_device> m_aux_con;
+	optional_device<pc_kbdc_device> m_ps2_con;
+	optional_device<pc_kbdc_device> m_aux_con;
 	required_device<sis950_acpi_device> m_acpi;
 	required_device<sis950_smbus_device> m_smbus;
 

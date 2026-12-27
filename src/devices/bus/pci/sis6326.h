@@ -36,7 +36,7 @@ protected:
 	void vmi_map(address_map &map) ATTR_COLD;
 
 	required_device<sis6326_vga_device> m_vga;
-	required_memory_region m_bios;
+	optional_memory_region m_bios;
 private:
 	void legacy_memory_map(address_map &map) ATTR_COLD;
 	void legacy_io_map(address_map &map) ATTR_COLD;
@@ -119,8 +119,19 @@ protected:
 	virtual const tiny_rom_entry *device_rom_region() const override ATTR_COLD;
 };
 
+// on-board variant, video BIOS is part of the system BIOS
+class sis6326_onboard_device : public sis6326_agp_device
+{
+public:
+	sis6326_onboard_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+
+protected:
+	virtual const tiny_rom_entry *device_rom_region() const override ATTR_COLD;
+};
+
 DECLARE_DEVICE_TYPE(SIS6326_PCI, sis6326_pci_device)
 DECLARE_DEVICE_TYPE(SIS6326_AGP, sis6326_agp_device)
 DECLARE_DEVICE_TYPE(SIS6326_DVD, sis6326_dvd_device)
+DECLARE_DEVICE_TYPE(SIS6326_ONBOARD, sis6326_onboard_device)
 
 #endif // MAME_BUS_PCI_SIS6326_H

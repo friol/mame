@@ -34,6 +34,7 @@ TODO:
 DEFINE_DEVICE_TYPE(SIS6326_PCI, sis6326_pci_device,   "sis6326_pci",   "SiS 6326 PCI card")
 DEFINE_DEVICE_TYPE(SIS6326_AGP, sis6326_agp_device,   "sis6326_agp",   "SiS 6326 AGP card")
 DEFINE_DEVICE_TYPE(SIS6326_DVD, sis6326_dvd_device,   "sis6326_dvd",   "SiS 6326 DVD card")
+DEFINE_DEVICE_TYPE(SIS6326_ONBOARD, sis6326_onboard_device, "sis6326_onboard", "SiS 6326 on-board AGP video")
 
 
 sis6326_pci_device::sis6326_pci_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock)
@@ -93,8 +94,11 @@ void sis6326_pci_device::device_start()
 	add_map(128, M_IO, FUNC(sis6326_pci_device::vmi_map));
 
 	// TODO: should really read the actual BIOS size and set md23 accordingly
-	add_rom((u8 *)m_bios->base(), 0x10000);
-	expansion_rom_base = 0xc0000;
+	if (m_bios.found())
+	{
+		add_rom((u8 *)m_bios->base(), 0x10000);
+		expansion_rom_base = 0xc0000;
+	}
 
 	// INTA#
 	// TODO: VGA D3/MD27 can strap this to no irq pin
@@ -794,3 +798,13 @@ void sis6326_dvd_device::device_add_mconfig(machine_config &config)
 	// TODO: extra TV out (by definition)
 }
 
+
+sis6326_onboard_device::sis6326_onboard_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: sis6326_agp_device(mconfig, SIS6326_ONBOARD, tag, owner, clock)
+{
+}
+
+const tiny_rom_entry *sis6326_onboard_device::device_rom_region() const
+{
+	return nullptr;
+}

@@ -41,6 +41,7 @@ TODO:
 #define LOG_MAP    (1U << 3) // log full remaps
 #define LOG_LPC    (1U << 4) // log LPC legacy regs
 #define LOG_IRQ    (1U << 5) // log IRQ remaps and state
+#define LOG_POST   (1U << 6) // log POST codes
 
 #define VERBOSE (LOG_GENERAL | LOG_IO | LOG_TODO | LOG_IRQ)
 //#define LOG_OUTPUT_FUNC osd_printf_info
@@ -56,7 +57,12 @@ TODO:
 DEFINE_DEVICE_TYPE(SIS950_LPC, sis950_lpc_device, "sis950_lpc", "SiS 950 LPC Super-South Bridge")
 
 sis950_lpc_device::sis950_lpc_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
-	: pci_device(mconfig, SIS950_LPC, tag, owner, clock)
+	: sis950_lpc_device(mconfig, SIS950_LPC, tag, owner, clock)
+{
+}
+
+sis950_lpc_device::sis950_lpc_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock)
+	: pci_device(mconfig, type, tag, owner, clock)
 	, m_host_cpu(*this, finder_base::DUMMY_TAG)
 	, m_flash_rom(*this, finder_base::DUMMY_TAG)
 	, m_pic_master(*this, "pic_master")
@@ -453,6 +459,13 @@ template <unsigned N> void sis950_lpc_device::memory_map(address_map &map)
 	);
 }
 
+void sis950_lpc_device::keybc_map(address_map &map)
+{
+	map(0x0060, 0x0060).rw(m_keybc, FUNC(ps2_keyboard_controller_device::data_r), FUNC(ps2_keyboard_controller_device::data_w));
+	// undocumented but read, assume LPC compliant
+	map(0x0064, 0x0064).rw(m_keybc, FUNC(ps2_keyboard_controller_device::status_r), FUNC(ps2_keyboard_controller_device::command_w));
+}
+
 void sis950_lpc_device::io_map(address_map &map)
 {
 	// Legacy ISA (page 177)
@@ -462,11 +475,8 @@ void sis950_lpc_device::io_map(address_map &map)
 	map(0x0020, 0x0021).rw(m_pic_master, FUNC(pic8259_device::read), FUNC(pic8259_device::write));
 	// map(0x0040, 0x0043) PIT
 	map(0x0040, 0x0043).rw(m_pit, FUNC(pit8254_device::read), FUNC(pit8254_device::write));
-	map(0x0060, 0x0060).rw(m_keybc, FUNC(ps2_keyboard_controller_device::data_r), FUNC(ps2_keyboard_controller_device::data_w));
 	// map(0x0061, 0x0061) NMI Status Register
 	map(0x0061, 0x0061).rw(FUNC(sis950_lpc_device::nmi_status_r), FUNC(sis950_lpc_device::nmi_control_w));
-	// undocumented but read, assume LPC compliant
-	map(0x0064, 0x0064).rw(m_keybc, FUNC(ps2_keyboard_controller_device::status_r), FUNC(ps2_keyboard_controller_device::command_w));
 	// map(0x0070, 0x0070) CMOS and NMI Mask
 	map(0x0070, 0x0070).w(FUNC(sis950_lpc_device::rtc_index_w));
 	map(0x0071, 0x0071).rw(FUNC(sis950_lpc_device::rtc_data_r), FUNC(sis950_lpc_device::rtc_data_w));
@@ -551,6 +561,7 @@ void sis950_lpc_device::map_extra(uint64_t memory_window_start, uint64_t memory_
 	m_isabus->remap(AS_PROGRAM, 0, 1 << 24);
 	m_isabus->remap(AS_IO, 0, 0xffff);
 	io_space->install_device(0, 0x07ff, *this, &sis950_lpc_device::io_map);
+	io_space->install_device(0, 0x07ff, *this, &sis950_lpc_device::keybc_map);
 
 	LOGMAP("LPC Remapping table (BIOS: %02x, flash: %02x)\n", m_bios_control, m_flash_control);
 
@@ -745,6 +756,7 @@ void sis950_lpc_device::at_page8_w(offs_t offset, uint8_t data)
 	case 0:
 		// matches boot_state_infos_phoenix
 		//m_boot_state_hook((offs_t)0, data);
+		LOGMASKED(LOG_POST, "%s: POST %02x\n", machine().describe_context(), data);
 		break;
 	case 1:
 		m_dma_offset[BIT(offset, 3)][2] = data;

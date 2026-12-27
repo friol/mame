@@ -869,7 +869,11 @@ void device_ata_hle_interface::control_w(offs_t offset, uint16_t data, uint16_t 
 					}
 				}
 				else if (m_busy_timer->param() == PARAM_RESET)
+				{
+					// device 0 is selected after a software reset (unlike DEVICE RESET, which preserves the current selection)
+					m_device_head &= ~IDE_DEVICE_HEAD_DRV;
 					soft_reset();
+				}
 			}
 			break;
 		}
