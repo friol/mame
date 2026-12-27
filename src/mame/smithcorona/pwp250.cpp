@@ -10,7 +10,7 @@
 
 	Reference: https://commons.wikimedia.org/wiki/File:Smith_corona_2.8_inch_3_inch_diskette.jpg
 
-	The same type of disk should be used by Akai X7000 sampler, Sharp MZ-800 and Nintendo Famicom Disk System.
+	The same type of disk is used by the Akai X7000 sampler, Sharp MZ-800 and Nintendo Famicom Disk System.
 
     Main board (partial):
       Z80
@@ -41,7 +41,7 @@
 
     TODO:
     - printer mechanism (all commands to the motor controller are ignored)
-    - dictionary ROM, needed by the spelling and grammar functions
+    - dump dictionary ROM, needed by the spelling and grammar functions
     - the clocks are unverified. The delays used to skip disk blocks only work
       if a byte from the disk takes between 404 and 448 CPU cycles.
     - the encoding of the disks (MFM, LSB first) is unverified
@@ -838,7 +838,6 @@ void pwp250_state::pwp250(machine_config &config)
 
 	QUICKDISK(config, m_drive);
 }
-
 
 //**************************************************************************
 //  ROM DEFINITIONS
