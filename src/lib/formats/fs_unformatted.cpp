@@ -99,6 +99,9 @@ void unformatted_image::enumerate_f(floppy_enumerator &fe) const
 		fe.add_raw("u3dsdd", FSI_35_DSDD, "Unformatted 3\" double-sided double-density");
 	if(all || best_3 == FSI_3_SSDD)
 		fe.add_raw("u3ssdd", FSI_35_SSDD, "Unformatted 3\" single-sided double-density");
+
+	if(all || form_factor == floppy_image::FF_28)
+		fe.add_raw("u28ssdd", FSI_28_SSDD, "Unformatted 2\"8 Quick Disk (one side)");
 }
 
 void unformatted_image::format(u32 key, floppy_image *image)
@@ -127,6 +130,8 @@ void unformatted_image::format(u32 key, floppy_image *image)
 
 	case FSI_3_DSDD: image->set_form_variant(floppy_image::FF_3, floppy_image::DSDD); break;
 	case FSI_3_SSDD: image->set_form_variant(floppy_image::FF_3, floppy_image::SSDD); break;
+
+	case FSI_28_SSDD: image->set_form_variant(floppy_image::FF_28, floppy_image::SSDD); break;
 	}
 }
 

@@ -42,6 +42,8 @@ public:
 
 		FSI_3_DSDD,
 		FSI_3_SSDD,
+
+		FSI_28_SSDD,
 	};
 
 	unformatted_image() : manager_t() {}

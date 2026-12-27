@@ -528,6 +528,7 @@ public:
 	//! Form factors
 	enum {
 		FF_UNKNOWN  = 0x00000000, //!< Unknown, useful when converting
+		FF_28       = 0x20203832, //!< "28  " 2.8 inch disk (Quick Disk)
 		FF_3        = 0x20202033, //!< "3   " 3 inch disk
 		FF_35       = 0x20203533, //!< "35  " 3.5 inch disk
 		FF_525      = 0x20353235, //!< "525 " 5.25 inch disk
