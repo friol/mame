@@ -60,6 +60,14 @@ public:
 	void write_cts(int state);
 	void write_txc(int state);
 
+	// port 1 pins with a second function
+	void write_p12(int state); // event counter input for timer 2
+	void write_p13(int state); // event counter input for timer 3
+	void write_p17(int state); // port 1 interrupt request
+
+	// interrupt acknowledge cycle in 8086 mode, returns the vector
+	uint8_t inta_r();
+
 	void write(offs_t offset, u8 data);
 	uint8_t read(offs_t offset);
 
@@ -97,6 +105,8 @@ private:
 	uint8_t m_mode;
 	uint8_t m_port1_control;
 	uint8_t m_interrupts, m_current_interrupt_level;
+	uint8_t m_int_request, m_int_service;
+	uint8_t m_p12, m_p13, m_p17;
 	uint8_t m_tx_buffer, m_rx_buffer;
 	uint8_t m_port1_int, m_port2_int;
 	uint8_t m_timers[5];
@@ -111,6 +121,12 @@ private:
 	uint8_t m_sync1, m_sync2, m_sync8, m_sync16;
 
 	TIMER_CALLBACK_MEMBER(timer_check);
+
+	void count_timer(int which);
+	void request_interrupt(int level);
+	int pending_interrupt() const;
+	uint8_t acknowledge_interrupt();
+	void update_interrupt();
 
 	void receive_clock();
 	void sync1_rxc();

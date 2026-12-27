@@ -209,6 +209,9 @@ i8256_device::i8256_device(const machine_config &mconfig, const char *tag, devic
 	m_rxd(1),
 	m_cts(1),
 	m_txc(0),
+	m_data_bits_count(8),
+	m_parity(PARITY_NONE),
+	m_stop_bits(STOP_BITS_1),
 	m_timer(nullptr)
 {
 }
@@ -223,12 +226,19 @@ void i8256_device::device_start()
 	save_item(NAME(m_port1_control));
 	save_item(NAME(m_interrupts));
 	save_item(NAME(m_current_interrupt_level));
+	save_item(NAME(m_int_request));
+	save_item(NAME(m_int_service));
+	save_item(NAME(m_p12));
+	save_item(NAME(m_p13));
+	save_item(NAME(m_p17));
 	save_item(NAME(m_rx_buffer));
 	save_item(NAME(m_tx_buffer));
 	save_item(NAME(m_port1_int));
 	save_item(NAME(m_port2_int));
 	save_item(NAME(m_timers));
 	save_item(NAME(m_status));
+
+	m_p12 = m_p13 = m_p17 = 0;
 
 	m_timer = timer_alloc(FUNC(i8256_device::timer_check), this);
 }
@@ -241,6 +251,9 @@ void i8256_device::device_reset()
 	m_mode = 0;
 	m_port1_control = 0;
 	m_interrupts = 0;
+	m_current_interrupt_level = 0;
+	m_int_request = 0;
+	m_int_service = 0;
 
 	m_tx_buffer = 0;
 	m_rx_buffer = 0;
@@ -257,16 +270,77 @@ TIMER_CALLBACK_MEMBER(i8256_device::timer_check)
 {
 	for (int i = 0; i < 5; ++i)
 	{
-		if (m_timers[i] > 0)
-		{
-			m_timers[i]--;
-			if (m_timers[i] == 0 && BIT(m_interrupts,timer_interrupt[i])) // If the interrupt is enabled
-			{
-				m_current_interrupt_level = timer_interrupt[i];
-				m_out_int_cb(1); // it occurs when the counter changes from 1 to 0.
-			}
-		}
+		// timers 2 and 3 can count external events instead
+		if ((i == 1 && BIT(m_mode, I8256_MODE_CT2)) || (i == 2 && BIT(m_mode, I8256_MODE_CT3)))
+			continue;
+
+		count_timer(i);
 	}
+}
+
+void i8256_device::count_timer(int which)
+{
+	if (m_timers[which] > 0)
+	{
+		m_timers[which]--;
+
+		// the interrupt occurs when the counter changes from 1 to 0
+		// if BITI is set, level 1 belongs to the port 1 interrupt instead of timer 2
+		if (m_timers[which] == 0 && !(which == 1 && BIT(m_command1, I8256_CMD1_BITI)))
+			request_interrupt(timer_interrupt[which]);
+	}
+}
+
+void i8256_device::request_interrupt(int level)
+{
+	// requests are only latched while the level is enabled
+	if (BIT(m_interrupts, level))
+	{
+		m_int_request |= 1 << level;
+		update_interrupt();
+	}
+}
+
+int i8256_device::pending_interrupt() const
+{
+	for (int level = 0; level < 8; level++)
+	{
+		// in nested mode, a level in service blocks itself and the lower priorities
+		if (BIT(m_command3, I8256_CMD3_NIE) && BIT(m_int_service, level))
+			return -1;
+		if (BIT(m_int_request, level))
+			return level;
+	}
+	return -1;
+}
+
+uint8_t i8256_device::acknowledge_interrupt()
+{
+	const int level = pending_interrupt();
+	if (level >= 0)
+	{
+		m_current_interrupt_level = level;
+		m_int_request &= ~(1 << level);
+		if (BIT(m_command3, I8256_CMD3_NIE))
+			m_int_service |= 1 << level;
+	}
+
+	// drop the output even if another request is pending, so that edge triggered inputs see it
+	m_out_int_cb(0);
+	update_interrupt();
+
+	return m_current_interrupt_level;
+}
+
+void i8256_device::update_interrupt()
+{
+	m_out_int_cb(pending_interrupt() >= 0 ? 1 : 0);
+}
+
+uint8_t i8256_device::inta_r()
+{
+	// TODO: in 8085 mode the device supplies a RST instruction
+	return 0x40 | acknowledge_interrupt();
 }
 
 uint8_t i8256_device::read(offs_t offset)
@@ -293,14 +367,15 @@ uint8_t i8256_device::read(offs_t offset)
 		case I8256_REG_INTEN:
 			return m_interrupts;
 		case I8256_REG_INTAD:
-			m_out_int_cb(0);
+			if (!machine().side_effects_disabled())
+				acknowledge_interrupt();
 			return m_current_interrupt_level*4;
 		case I8256_REG_BUFFER:
 			return m_rx_buffer;
 		case I8256_REG_PORT1:
-			return m_port1_int;
+			return p1_r();
 		case I8256_REG_PORT2:
-			return m_port2_int;
+			return p2_r();
 		case I8256_REG_TIMER1:
 		case I8256_REG_TIMER2:
 		case I8256_REG_TIMER3:
@@ -308,7 +383,7 @@ uint8_t i8256_device::read(offs_t offset)
 		case I8256_REG_TIMER5:
 			return m_timers[reg-10];
 		case I8256_REG_STATUS:
-			return m_status;
+			return m_status | (pending_interrupt() >= 0 ? (1 << I8256_STATUS_INT) : 0);
 		default:
 			LOG("I8256 Read unmapped register: %u\n", reg);
 			return 0xff;
@@ -371,12 +446,23 @@ void i8256_device::write(offs_t offset, u8 data)
 			}
 			break;
 		case I8256_REG_CMD3:
-			m_command3 = data;
-			if (BIT(m_command3,I8256_CMD3_RST))
+			// bit 7 selects whether the other bits written as 1 are set or reset
+			if (BIT(data, I8256_CMD3_SET))
+				m_command3 |= data & 0x76;
+			else
+				m_command3 &= ~(data & 0x76);
+
+			if (BIT(data, I8256_CMD3_RST))
 			{
 				m_interrupts = 0;
+				m_int_request = 0;
+				m_int_service = 0;
 				m_status = 0x30;
 			}
+			if (BIT(data, I8256_CMD3_END))
+				m_int_service &= m_int_service - 1; // end of the highest priority interrupt in service
+
+			update_interrupt();
 			break;
 		case I8256_REG_MODE:
 			m_mode = data;
@@ -389,16 +475,18 @@ void i8256_device::write(offs_t offset, u8 data)
 			break;
 		case I8256_REG_INTAD: // reset interrupt
 			m_interrupts = m_interrupts & ~data;
+			m_int_request &= m_interrupts;
+			update_interrupt();
 			break;
 		case I8256_REG_BUFFER:
 			LOG("I8256 write serial: %u\n", data);
 			m_tx_buffer = data;
 			break;
 		case I8256_REG_PORT1:
-			m_port1_int = data;
+			p1_w(data);
 			break;
 		case I8256_REG_PORT2:
-			m_port2_int = data;
+			p2_w(data);
 			break;
 		case I8256_REG_TIMER1:
 		case I8256_REG_TIMER2:
@@ -433,22 +521,45 @@ uint8_t i8256_device::p1_r()
 
 void i8256_device::p1_w(uint8_t data)
 {
-	m_port1_int = (m_port1_int & ~m_port1_control) | (data & m_port1_control);
+	m_port1_int = data;
 	m_out_p1_cb(0, m_port1_int & m_port1_control);
 }
 
 uint8_t i8256_device::p2_r()
 {
-	uint8_t p2c = m_mode & 0x03;
-	if (p2c == I8256_PORT2C_II || p2c == I8256_PORT2C_IO)
-		return m_in_p2_cb(0);
-	else
-		return m_port2_int;
+	switch (m_mode & 0x07)
+	{
+		case I8256_PORT2C_II: return m_in_p2_cb(0);
+		case I8256_PORT2C_IO: return (m_in_p2_cb(0) & 0xf0) | (m_port2_int & 0x0f);
+		case I8256_PORT2C_OI: return (m_port2_int & 0xf0) | (m_in_p2_cb(0) & 0x0f);
+		default: return m_port2_int; // TODO: handshake modes
+	}
+}
+
+void i8256_device::write_p12(int state)
+{
+	if (!m_p12 && state && BIT(m_mode, I8256_MODE_CT2))
+		count_timer(1);
+	m_p12 = state ? 1 : 0;
+}
+
+void i8256_device::write_p13(int state)
+{
+	if (!m_p13 && state && BIT(m_mode, I8256_MODE_CT3))
+		count_timer(2);
+	m_p13 = state ? 1 : 0;
+}
+
+void i8256_device::write_p17(int state)
+{
+	if (!m_p17 && state && BIT(m_command1, I8256_CMD1_BITI))
+		request_interrupt(I8256_INT_TIMER2);
+	m_p17 = state ? 1 : 0;
 }
 
 void i8256_device::p2_w(uint8_t data)
 {
-	uint8_t p2c = m_mode & 0x03;
+	uint8_t p2c = m_mode & 0x07;
 	m_port2_int = data;
 	uint8_t port2_data = 0;
 	switch (p2c)
