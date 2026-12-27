@@ -304,6 +304,8 @@ void mc68ez328_device::internal_map(address_map &map)
 	map(0xfffff116, 0xfffff117).rw(FUNC(mc68ez328_device::csd_r), FUNC(mc68ez328_device::csd_w));
 	map(0xfffff118, 0xfffff119).rw(FUNC(mc68ez328_device::emucs_r), FUNC(mc68ez328_device::emucs_w));
 
+	map(0xfffff41e, 0xfffff41e).rw(FUNC(mc68ez328_device::pdkben_r), FUNC(mc68ez328_device::pdkben_w));
+
 	map(0xfffff502, 0xfffff503).rw(FUNC(mc68ez328_device::pwms_r), FUNC(mc68ez328_device::pwms_w));
 	map(0xfffff504, 0xfffff504).rw(FUNC(mc68ez328_device::pwmp_r), FUNC(mc68ez328_device::pwmp_w));
 	map(0xfffff505, 0xfffff505).rw(FUNC(mc68ez328_device::pwmcnt_r), FUNC(mc68ez328_device::pwmcnt_w));
@@ -554,6 +556,9 @@ void mc68ez328_device::device_reset()
 	m_csd = 0x0020;
 	m_emucs = 0x0060;
 
+	m_pdkben = 0x00;
+	m_pdkbd_in = 0xff;
+
 	m_pwmc = 0x0020;
 	m_pwmp = 0xfe;
 	m_pwmcnt = 0x00;
@@ -726,6 +731,9 @@ void mc68328_device::register_state_save()
 void mc68ez328_device::register_state_save()
 {
 	mc68328_base_device::register_state_save();
+
+	save_item(NAME(m_pdkben));
+	save_item(NAME(m_pdkbd_in));
 
 	save_item(NAME(m_pwmp));
 	save_item(NAME(m_pwmcnt));
@@ -1811,6 +1819,39 @@ u8 mc68328_base_device::pdirqedge_r() // 0x41f
 {
 	LOGMASKED(LOG_GPIO_D, "%s: pdirqedge_r: PDIRQEDGE: %02x\n", machine().describe_context(), m_pdirqedge);
 	return m_pdirqedge;
+}
+
+
+//-------------------------------------------------
+//  GPIO hardware - Port D keyboard interrupt, EZ variant
+//-------------------------------------------------
+
+void mc68ez328_device::update_kbd_interrupt()
+{
+	// level sensitive: asserted while any enabled pin is low
+	set_interrupt_line(INT_KB, (m_pdkben & ~m_pdkbd_in) ? 1 : 0);
+}
+
+void mc68ez328_device::port_d_kbd_w(u8 data)
+{
+	if (m_pdkbd_in != data)
+	{
+		m_pdkbd_in = data;
+		update_kbd_interrupt();
+	}
+}
+
+void mc68ez328_device::pdkben_w(u8 data) // 0x41e
+{
+	LOGMASKED(LOG_GPIO_D, "%s: pdkben_w: PDKBEN = %02x\n", machine().describe_context(), data);
+	m_pdkben = data;
+	update_kbd_interrupt();
+}
+
+u8 mc68ez328_device::pdkben_r() // 0x41e
+{
+	LOGMASKED(LOG_GPIO_D, "%s: pdkben_r: PDKBEN: %02x\n", machine().describe_context(), m_pdkben);
+	return m_pdkben;
 }
 
 

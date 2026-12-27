@@ -1053,6 +1053,9 @@ class mc68ez328_device : public mc68328_base_device
 public:
 	mc68ez328_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock);
 
+	// port D pin levels as seen by the keyboard interrupt (active low)
+	void port_d_kbd_w(u8 data);
+
 protected:
 	mc68ez328_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock, address_map_constructor imap);
 	void internal_map(address_map &map) ATTR_COLD;
@@ -1142,6 +1145,10 @@ private:
 
 	virtual void scr_w(u8 data) override;
 
+	void pdkben_w(u8 data);
+	u8 pdkben_r();
+	void update_kbd_interrupt();
+
 	void csa_w(offs_t offset, u16 data, u16 mem_mask);
 	void csb_w(offs_t offset, u16 data, u16 mem_mask);
 	void csc_w(offs_t offset, u16 data, u16 mem_mask);
@@ -1189,6 +1196,10 @@ private:
 	u16 m_csc;          // Group C Chip-Select Register
 	u16 m_csd;          // Group D Chip-Select Register
 	u16 m_emucs;        // Emulation Chip-Select Register
+
+	// $(FF)FFF41E
+	u8  m_pdkben;       // Port D Keyboard Enable Register
+	u8  m_pdkbd_in;     // Port D pin levels for the keyboard interrupt (internal, not readable)
 
 	// $(FF)FFF502
 	u8  m_pwmp;         // PWM Period Register
