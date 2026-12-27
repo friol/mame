@@ -22,6 +22,7 @@ public:
 	auto intrq_wr_callback() { return intrq_cb.bind(); }
 	auto drq_wr_callback() { return drq_cb.bind(); }
 	auto hdl_wr_callback() { return hdl_cb.bind(); }
+	auto we_wr_callback() { return we_cb.bind(); }
 	auto mtr0_wr_callback() { return mtr0_cb.bind(); }
 	auto us_wr_callback() { return us_cb.bind(); }
 	auto idx_wr_callback() { return idx_cb.bind(); }
@@ -59,6 +60,7 @@ public:
 	void set_select_lines_connected(bool select);
 	void set_ts_line_connected(bool ts);
 	void set_floppy(floppy_image_device *image);
+	void set_floppy(int unit, floppy_image_device *image);
 	virtual void soft_reset();
 
 protected:
@@ -241,7 +243,7 @@ protected:
 	int main_phase;
 
 	live_info cur_live, checkpoint_live;
-	devcb_write_line intrq_cb, drq_cb, hdl_cb, mtr0_cb, idx_cb;
+	devcb_write_line intrq_cb, drq_cb, hdl_cb, we_cb, mtr0_cb, idx_cb;
 	devcb_read_line ts_cb;
 	devcb_write8 us_cb;
 	bool cur_irq, irq, drq, internal_drq, tc, tc_done, locked, mfm, scan_done, base_mode_pending;
@@ -254,6 +256,7 @@ protected:
 	uint8_t fifocfg;
 	uint8_t precomp;
 	uint16_t spec;
+	int we = 0;
 	int sector_size;
 	int cur_rate;
 	int selected_drive;
@@ -349,6 +352,7 @@ protected:
 
 	void live_start(floppy_info &fi, int live_state);
 	void live_abort();
+	void set_we(int state);
 	void checkpoint();
 	void rollback();
 	void live_delay(int state);

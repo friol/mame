@@ -215,6 +215,7 @@ upd765_family_device::upd765_family_device(const machine_config &mconfig, device
 	intrq_cb(*this),
 	drq_cb(*this),
 	hdl_cb(*this),
+	we_cb(*this),
 	mtr0_cb(*this),
 	idx_cb(*this),
 	ts_cb(*this, ASSERT_LINE),
@@ -309,6 +310,7 @@ void upd765_family_device::device_start()
 	save_item(NAME(fifocfg));
 	save_item(NAME(precomp));
 	save_item(NAME(spec));
+	save_item(NAME(we));
 	save_item(NAME(sector_size));
 	save_item(NAME(cur_rate));
 	save_item(NAME(selected_drive));
@@ -508,6 +510,19 @@ void upd765_family_device::set_floppy(floppy_image_device *flop)
 		flop->setup_index_pulse_cb(floppy_image_device::index_pulse_cb(&upd765_family_device::index_callback, this));
 	else
 		idx_cb(0);
+}
+
+// attach a drive to one unit only
+void upd765_family_device::set_floppy(int unit, floppy_image_device *flop)
+{
+	floppy_image_device *const old = flopi[unit].dev;
+	flopi[unit].dev = flop;
+	if(old && old != flop && std::none_of(std::begin(flopi), std::end(flopi), [old] (floppy_info const &fi) { return fi.dev == old; })) {
+		old->setup_index_pulse_cb(floppy_image_device::index_pulse_cb());
+		old->ds_w(-1);
+	}
+	if(flop)
+		flop->setup_index_pulse_cb(floppy_image_device::index_pulse_cb(&upd765_family_device::index_callback, this));
 }
 
 uint8_t ps2_fdc_device::sra_r()
@@ -926,6 +941,7 @@ void upd765_family_device::live_sync()
 			}
 			if(cur_live.state == IDLE) {
 				cur_live.pll.stop_writing(cur_live.fi->dev, cur_live.tm);
+				set_we(0);
 				cur_live.tm = attotime::never;
 				cur_live.fi->live = false;
 				cur_live.fi = nullptr;
@@ -933,6 +949,14 @@ void upd765_family_device::live_sync()
 		}
 		cur_live.next_state = -1;
 		checkpoint();
+	}
+}
+
+void upd765_family_device::set_we(int state)
+{
+	if(we != state) {
+		we = state;
+		we_cb(we);
 	}
 }
 
@@ -945,6 +969,7 @@ void upd765_family_device::live_abort()
 
 	if(cur_live.fi) {
 		cur_live.pll.stop_writing(cur_live.fi->dev, cur_live.tm);
+		set_we(0);
 		cur_live.fi->live = false;
 		cur_live.fi = nullptr;
 	}
@@ -1237,6 +1262,7 @@ void upd765_family_device::live_run(attotime limit)
 
 		case WRITE_SECTOR_DATA:
 			cur_live.pll.start_writing(cur_live.tm, cur_live.fi->dev);
+			set_we(1);
 			if(mfm) {
 				if(cur_live.byte_counter < 12)
 					live_write_mfm(0x00);
@@ -1253,6 +1279,7 @@ void upd765_family_device::live_run(attotime limit)
 					live_write_mfm(0x4e);
 				else {
 					cur_live.pll.stop_writing(cur_live.fi->dev, cur_live.tm);
+					set_we(0);
 					cur_live.state = IDLE;
 					return;
 				}
@@ -1271,6 +1298,7 @@ void upd765_family_device::live_run(attotime limit)
 					live_write_fm(0xff);
 				else {
 					cur_live.pll.stop_writing(cur_live.fi->dev, cur_live.tm);
+					set_we(0);
 					cur_live.state = IDLE;
 					return;
 				}
@@ -2583,6 +2611,7 @@ void upd765_family_device::format_track_continue(floppy_info &fi)
 			LOGSTATE("WRITE_TRACK_PRE_SECTORS\n");
 			live_start(fi, WRITE_TRACK_PRE_SECTORS);
 			cur_live.pll.start_writing(machine().time(), cur_live.fi->dev);
+			set_we(1);
 			return;
 
 		case TRACK_DONE:

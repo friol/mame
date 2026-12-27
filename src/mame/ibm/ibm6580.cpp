@@ -55,7 +55,7 @@ To do:
 
 - 92-key keyboard variant, keyboard click/beep, keyboard layouts
 
-- 25-line video board (instant scroll, sub/superscripts, graphics mode)
+- 25-line video board (sub/superscripts)
 - 66-line video board (apparently requires 'new' ROM)
 
 - floppy adapter board, single and double density floppies
@@ -63,12 +63,14 @@ To do:
 - printer
 - speaker
 
-- pass BAT with no errors (Basic Assurance Test)
 - pass RNA with no errors (Resident Non-Automatic Test)
 - pass PDD with no errors (Problem Determination Disk)
 - pass CED with no errors (Customer Engineering Diagnostics)
 
-- boot Textpack successfully (currently crashes with *90x* message)
+Notes on Textpack 1:
+
+- it needs at least 160K of RAM, and stops with a *90x* message otherwise
+- press End to save a document and leave the typing screen
 
 
 Useful documents:
@@ -153,6 +155,7 @@ Notes on floppy drive:
 #include "cpu/i86/i86.h"
 #include "cpu/mcs48/mcs48.h"
 #include "imagedev/floppy.h"
+#include "formats/flopimg.h"
 #include "machine/i8251.h"
 #include "machine/i8255.h"
 #include "machine/i8257.h"
@@ -181,6 +184,99 @@ Notes on floppy drive:
 #define LOGDBG(...) LOGMASKED(LOG_DEBUG, __VA_ARGS__)
 
 
+/*
+ * Diagnostic loopback of the diskette adapter.  In wrap mode the FDC is cut off from the drives:
+ * its read data comes from a raw bitstream written by the host, and its index input from two port
+ * pins of the adapter MCU.  Modelled as a drive whose "track" is whatever the host has written.
+ */
+class dw_wrap_drive_device : public floppy_image_device
+{
+public:
+	dw_wrap_drive_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+
+	virtual const char *image_interface() const noexcept override { return nullptr; }
+
+	void data_w(uint8_t data) { m_stream.push_back(data); }
+	void index_w(int state);
+	attotime play();
+	void stop();
+
+protected:
+	virtual void device_start() override ATTR_COLD;
+	virtual void setup_characteristics() override;
+
+private:
+	std::vector<uint8_t> m_stream;
+};
+
+DECLARE_DEVICE_TYPE(DW_WRAP_DRIVE, dw_wrap_drive_device)
+DEFINE_DEVICE_TYPE(DW_WRAP_DRIVE, dw_wrap_drive_device, "dw_wrap_drive", "Displaywriter diskette adapter wrap")
+
+dw_wrap_drive_device::dw_wrap_drive_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: floppy_image_device(mconfig, DW_WRAP_DRIVE, tag, owner, clock)
+{
+	set_user_loadable(false);
+}
+
+void dw_wrap_drive_device::setup_characteristics()
+{
+	m_form_factor = floppy_image::FF_8;
+	m_tracks = 1;
+	m_sides = 1;
+	set_rpm(360);
+}
+
+void dw_wrap_drive_device::device_start()
+{
+	floppy_image_device::device_start();
+	m_image = std::make_unique<floppy_image>(1, 1, floppy_image::FF_8);
+	m_revolution_start_time = attotime::never;
+	stop();
+}
+
+void dw_wrap_drive_device::index_w(int state)
+{
+	if (state != m_idx)
+	{
+		m_idx = state;
+		if (!m_cur_index_pulse_cb.isnull())
+			m_cur_index_pulse_cb(this, m_idx);
+	}
+}
+
+// present everything written so far to the FDC; returns the time needed to read it
+attotime dw_wrap_drive_device::play()
+{
+	constexpr int CELL = 200'000'000 / 83'333; // 2 us FM half-cells at 360 rpm
+
+	auto &buf = m_image->get_buffer(0, 0);
+	buf.clear();
+	uint32_t pos = CELL / 2;
+	for (uint8_t const data : m_stream)
+		for (int bit = 7; bit >= 0; bit--, pos += CELL)
+			if (BIT(data, bit) && pos < 200'000'000)
+				buf.push_back(floppy_image::MG_F | pos);
+	attotime const length = attotime::from_usec(m_stream.size() * 16);
+	m_stream.clear();
+
+	// the FDC may already have looked up to 1 ms ahead
+	attotime const lead = attotime::from_usec(1500);
+	m_mon = 0;
+	m_cache_start_time = m_cache_end_time = attotime::zero;
+	m_revolution_start_time = machine().time() + lead;
+	return lead + length;
+}
+
+void dw_wrap_drive_device::stop()
+{
+	m_stream.clear();
+	m_image->get_buffer(0, 0).clear();
+	m_mon = 1;
+	m_cache_start_time = m_cache_end_time = attotime::zero;
+	m_revolution_start_time = attotime::never;
+}
+
+
 namespace {
 
 #define UPD765_TAG      "upd765"
@@ -197,6 +293,10 @@ const uint8_t gfx_expand[16] = {
 class ibm6580_state : public driver_device
 {
 public:
+	static constexpr int H_TOTAL = 833;
+	static constexpr int V_TOTAL = 429;
+	static constexpr int V_VISIBLE = 400;
+
 	ibm6580_state(const machine_config &mconfig, device_type type, const char *tag)
 		: driver_device(mconfig, type, tag)
 		, m_p_videoram(*this, "videoram")
@@ -213,6 +313,7 @@ public:
 		, m_mcu(*this, "mcu")
 		, m_mcuppi(*this, "mcuppi")
 		, m_fdc(*this, UPD765_TAG)
+		, m_wrap(*this, "wrap")
 		, m_drive(*this, UPD765_TAG ":%u", 0U)
 	{ }
 
@@ -225,6 +326,9 @@ protected:
 private:
 	void pic_latch_w(uint16_t data);
 	void unk_latch_w(uint16_t data);
+	void update_irqs();
+	void timer_w(int state);
+	uint8_t video_status_r();
 
 	void p40_w(offs_t offset, uint8_t data);
 	uint8_t p40_r(offs_t offset);
@@ -237,6 +341,8 @@ private:
 	void vblank_w(int state);
 
 	uint8_t kb_data_r();
+	uint8_t ppi_r(offs_t offset);
+	void kb_ppi_strobe_w(int state);
 	void led_w(uint8_t data);
 	void ppi_c_w(uint8_t data);
 
@@ -262,9 +368,12 @@ private:
 
 	uint16_t m_gate = 0;
 	uint8_t m_dma0pg = 0;
-	uint8_t m_p40 = 0, m_p4a = 0, m_p50 = 0;
+	uint8_t m_p40 = 0, m_p4a = 0;
+	uint8_t m_irq_test = 0;
+	bool m_timer_irq = false, m_timer_out = false;
 	uint8_t m_kb_data = 0, m_ppi_c = 0, m_led_state = 0;
 	bool m_e000 = false;
+	bool m_kb_ppi_strobe = true;
 	bool m_kb_data_bit = false, m_kb_strobe = false, m_kb_clock = false;
 
 	uint8_t m_mcu_p1 = 0, m_mcu_p2 = 0;
@@ -273,11 +382,23 @@ private:
 	void mcu_io_w(offs_t offset, uint8_t data);
 	uint8_t mcu_io_r(offs_t offset);
 
+	void connect_drives();
+	void mcuppi_b_w(uint8_t data);
 	void mcuppi_c_w(uint8_t data);
+	void mcu_p1_w(uint8_t data);
+	TIMER_CALLBACK_MEMBER(wrap_play);
 
-	bool m_floppy_intrq = false, m_floppy_idle = false;
+	void update_mcu_irq();
+
+	bool write_gate() const { return m_we && !m_wrap_mode; }
+
+	bool m_we = false, m_we_ack = false;
+	bool m_wrap_mode = false;
+	emu_timer *m_wrap_timer = nullptr;
+
+	bool m_floppy_intrq = false, m_comm_irq = false;
 	uint8_t m_floppy_mcu_wrap = 0;
-	struct { floppy_image_device *image = nullptr; bool hdl = false; } m_floppy[2];
+	struct { floppy_image_device *image = nullptr; } m_floppy[2];
 
 	required_shared_ptr<uint16_t> m_p_videoram;
 	required_device<ram_device> m_ram;
@@ -293,6 +414,7 @@ private:
 	required_device<i8048_device> m_mcu;
 	required_device<i8255_device> m_mcuppi;
 	required_device<upd765a_device> m_fdc;
+	required_device<dw_wrap_drive_device> m_wrap;
 	required_device_array<floppy_connector, 2> m_drive;
 };
 
@@ -303,8 +425,15 @@ void ibm6580_state::p40_w(offs_t offset, uint8_t data)
 
 	switch (offset)
 	{
-	case 0:
-		m_p40 = data | 0x80;
+	case 0: // force IRQ 0-2
+		m_p40 = 0x80;
+		m_irq_test = (m_irq_test & ~0x07) | (data & 0x07);
+		update_irqs();
+		break;
+
+	case 1: // force IRQ 3-5
+		m_irq_test = (m_irq_test & ~0x38) | ((data & 0x07) << 3);
+		update_irqs();
 		break;
 
 	case 2:
@@ -323,14 +452,8 @@ void ibm6580_state::p40_w(offs_t offset, uint8_t data)
 		break;
 
 	case 5:
-		// write_gate0 doesn't work -- counter is read back as 0
-		if (BIT(data, 2))
-			// hack. video test checks timer counter value and this lets it pass.
-			m_pit8253->set_clockin(0, (double)26880000);
-		else
-			m_pit8253->set_clockin(0, 0.0);
 		m_p4a = data;
-		m_p50 = 0;
+		m_pit8253->write_gate0(BIT(data, 2));
 		break;
 
 	case 6:
@@ -340,8 +463,9 @@ void ibm6580_state::p40_w(offs_t offset, uint8_t data)
 	case 7:
 		break;
 
-	case 8:
-		m_p50 = data;
+	case 8: // timer interrupt latch
+		m_timer_irq = BIT(data, 0);
+		update_irqs();
 		break;
 
 	case 12:
@@ -358,19 +482,43 @@ uint8_t ibm6580_state::p40_r(offs_t offset)
 	switch (offset)
 	{
 	case 0:
-		data = m_p40;
-		m_p40 &= ~4;
+		data = m_p40 | (m_timer_irq ? 1 : 0);
+		if (!machine().side_effects_disabled())
+			m_p40 &= ~4;
 		break;
 
 	case 8:
-		data = m_p50;
-		m_p50 = 1;
+		data = m_timer_irq ? 1 : 0;
 		break;
 	}
 
 	LOGDBG("___ %02x == %02x\n", 0x40 + (offset << 1), data);
 
 	return data;
+}
+
+void ibm6580_state::timer_w(int state)
+{
+	// interrupt is latched when the counter expires
+	if (m_timer_out && !state)
+	{
+		m_timer_irq = true;
+		update_irqs();
+	}
+	m_timer_out = state;
+}
+
+void ibm6580_state::update_irqs()
+{
+	// every level can be forced by software; this is used by the power-on test
+	m_pic8259->ir0_w(BIT(m_irq_test, 0));
+	m_pic8259->ir1_w(BIT(m_irq_test, 1));
+	m_pic8259->ir2_w(BIT(m_irq_test, 2) || m_comm_irq);
+	m_pic8259->ir3_w(BIT(m_irq_test, 3) || (BIT(m_ppi_c, 3) && m_kb_ppi_strobe));
+	m_pic8259->ir4_w(BIT(m_irq_test, 4) || m_floppy_intrq || (BIT(m_mcuppi_c, 7) == 0));
+	m_pic8259->ir5_w(BIT(m_irq_test, 5));
+	m_pic8259->ir6_w(m_timer_irq);
+	m_pic8259->ir7_w(BIT(m_irq_test, 7));
 }
 
 void ibm6580_state::gate_open_w(offs_t offset, uint8_t data)
@@ -425,22 +573,51 @@ uint8_t ibm6580_state::video_r(offs_t offset)
 	switch (offset)
 	{
 	case 8:
-		// 25-line video board ID.  66-line is 0x40.
-		data = 1;
-		// pure guesswork.  0x20 cannot be zero when 0x10 is zero.  0x2 is unknown, may be vsync.
-		data |= (m_screen->hblank() ? 4 : 0);
-		data |= (m_screen->vblank() ? 8 : 0);
-		data |= ((m_screen->frame_number() & 1) ? 6 : 0);
-		data |= ((m_screen->vpos() > 196) ? 0x80 : 0);
-		if (m_e000) {
-			data |= (m_screen->vblank() ? 0x20 : 0);
-			data |= (m_screen->vblank() ? 0 : 0x10);
-		}
+		data = video_status_r();
 		break;
 	}
 
 	if (offset != 8)
 		LOG("Video %02x == %02x\n", 0xe000 + (offset << 1), data);
+
+	return data;
+}
+
+uint8_t ibm6580_state::video_status_r()
+{
+	/*
+	    25-line board, 66-line board returns 0x40 in board ID bits.
+
+	    bit     description
+
+	    0       board ID
+	    1       field
+	    2       horizontal blanking
+	    3       vertical sync
+	    4       ? toggles when enabled by writing to E004
+	    5       ? toggles when enabled by writing to E004
+	    7       row currently displayed has bit 13 of its row table entry set
+	*/
+	uint8_t data = 1;
+
+	// the monitor is interlaced, a field is 214.5 lines long.  screen device draws both fields at once.
+	int const field = m_screen->frame_number() & 1;
+	int const line = m_screen->vpos();
+	int const pos = ((((line * H_TOTAL) + m_screen->hpos()) / 2) + (field ? (H_TOTAL / 2) : 0)) % H_TOTAL;
+
+	if (field)
+		data |= 0x02;
+	if (pos < 325)
+		data |= 0x04;
+	if (line >= (V_TOTAL - 10))
+		data |= 0x08;
+	if (m_e000)
+		data |= m_screen->vblank() ? 0x20 : 0x10;
+
+	// row attributes are latched a bit later than horizontal blanking starts
+	int const row_pos = (line * H_TOTAL) + m_screen->hpos() - 200;
+	if ((row_pos >= 0) && (row_pos < (V_VISIBLE * H_TOTAL)) && BIT(m_p_videoram[row_pos / (16 * H_TOTAL)], 13))
+		data |= 0x80;
 
 	return data;
 }
@@ -460,14 +637,8 @@ void ibm6580_state::pic_latch_w(uint16_t data)
 	if (data)
 		m_p40 |= 8;
 
-	m_pic8259->ir0_w(data == 2 ? ASSERT_LINE : CLEAR_LINE);
-	m_pic8259->ir1_w(data == 2 ? ASSERT_LINE : CLEAR_LINE);
-	m_pic8259->ir2_w(data == 2 ? ASSERT_LINE : CLEAR_LINE);
-	m_pic8259->ir3_w(data == 2 ? ASSERT_LINE : CLEAR_LINE);
-	m_pic8259->ir4_w(data == 2 ? ASSERT_LINE : CLEAR_LINE);
-	m_pic8259->ir5_w(data == 2 ? ASSERT_LINE : CLEAR_LINE);
-	m_pic8259->ir6_w(data == 2 ? ASSERT_LINE : CLEAR_LINE);
-	m_pic8259->ir7_w(data == 2 ? ASSERT_LINE : CLEAR_LINE);
+	m_irq_test = (m_irq_test & 0x7f) | (BIT(data, 1) << 7);
+	update_irqs();
 }
 
 void ibm6580_state::unk_latch_w(uint16_t data)
@@ -556,6 +727,7 @@ void ibm6580_state::ppi_c_w(uint8_t data)
 	LOGKBD("PPI Port C %02x <- %02x\n", m_ppi_c, data);
 
 	m_ppi_c = data;
+	update_irqs();
 
 	// bit 3 -- mode 1 INTR.A out
 	// bit 4 -- mode 1 INTE
@@ -577,7 +749,7 @@ void ibm6580_state::ppi_c_w(uint8_t data)
 
 	// self-tests
 	m_kb_data_bit = BIT(data, 6) ^ !BIT(m_ppi_c, 7);
-	if (BIT(diff, 6)) m_ppi8255->pc4_w(!m_kb_data_bit);
+	if (BIT(diff, 6)) kb_ppi_strobe_w(!m_kb_data_bit);
 }
 
 uint8_t ibm6580_state::kb_data_r()
@@ -587,6 +759,24 @@ uint8_t ibm6580_state::kb_data_r()
 	LOGKBD("PPI Port A == %02x\n", data);
 
 	return data;
+}
+
+uint8_t ibm6580_state::ppi_r(offs_t offset)
+{
+	uint8_t data = m_ppi8255->read(offset);
+
+	// interrupt request is only set by the trailing edge of the strobe
+	if ((offset == 2) && !m_kb_ppi_strobe)
+		data &= ~0x08;
+
+	return data;
+}
+
+void ibm6580_state::kb_ppi_strobe_w(int state)
+{
+	m_kb_ppi_strobe = state;
+	m_ppi8255->pc4_w(state);
+	update_irqs();
 }
 
 void ibm6580_state::kb_data_w(int state)
@@ -626,7 +816,7 @@ void ibm6580_state::kb_strobe_w(int state)
 	{
 		LOGKBD("Kbd enqueue %02x (m_ppi_c %02x)\n", m_kb_data, m_ppi_c);
 	}
-	m_ppi8255->pc4_w(m_kb_strobe);
+	kb_ppi_strobe_w(m_kb_strobe);
 }
 
 void ibm6580_state::hrq_w(int state)
@@ -677,11 +867,68 @@ uint8_t ibm6580_state::mcu_io_r(offs_t offset)
 	return data;
 }
 
+void ibm6580_state::connect_drives()
+{
+	for (int unit = 0; unit < 4; unit++)
+		m_fdc->set_floppy(unit, (unit < 2) ? m_floppy[unit].image : nullptr);
+}
+
+// bit 2 = 1, bit 6 = 0 while the host tests the adapter
+void ibm6580_state::mcuppi_b_w(uint8_t data)
+{
+	m_mcuppi_b = data;
+
+	bool const wrap = (data & 0x44) == 0x04;
+	if (wrap != m_wrap_mode)
+	{
+		m_wrap_mode = wrap;
+		m_wrap->stop();
+		m_wrap->index_w(0);
+		update_mcu_irq();
+		if (wrap)
+			m_fdc->set_floppy(m_wrap);
+		else
+			connect_drives();
+	}
+}
+
+void ibm6580_state::mcu_p1_w(uint8_t data)
+{
+	m_mcu_p1 = data;
+	if (m_wrap_mode)
+		m_wrap->index_w((data & 0x18) != 0x18);
+}
+
+// The host writes the bitstream without polling, faster than it is shifted out, so the adapter
+// must be inserting wait states.  Approximate that by holding the CPU after the last byte.
+TIMER_CALLBACK_MEMBER(ibm6580_state::wrap_play)
+{
+	if (param)
+	{
+		m_wrap->stop(); // the bitstream is only sent once
+	}
+	else
+	{
+		attotime const length = m_wrap->play();
+		m_maincpu->spin_until_time(length);
+		m_wrap_timer->adjust(length, 1);
+	}
+}
+
 void ibm6580_state::mcuppi_c_w(uint8_t data)
 {
 	LOGDBG("MCU PPI PC <- %02x\n", data);
 	m_mcuppi_c = data;
-	m_mcu->set_input_line(MCS48_INPUT_IRQ, BIT(data, 3)); // invert?
+	update_mcu_irq();
+	update_irqs();
+}
+
+// The MCU is interrupted by the mailbox, and by changes of the FDC's write enable output until it
+// switches the erase current (P2 bit 2, active low) accordingly.
+void ibm6580_state::update_mcu_irq()
+{
+	bool const change = write_gate() != m_we_ack;
+	m_mcu->set_input_line(MCS48_INPUT_IRQ, (BIT(m_mcuppi_c, 3) || change) ? ASSERT_LINE : CLEAR_LINE);
 }
 
 // what happens on access to odd address ?
@@ -696,12 +943,18 @@ void ibm6580_state::floppy_w(offs_t offset, uint8_t data)
 		break;
 
 	case 1: // 8152 -- fdc reset?  status not checked
-		// m_fdc->soft_reset();
+		m_fdc->reset_w(1);
+		m_fdc->reset_w(0);
 		break;
 
 	case 2: // 8154
 		if (BIT(m_gate, 14))
 			m_floppy_mcu_wrap = data;
+		if (m_wrap_mode)
+		{
+			m_wrap->data_w(data);
+			m_wrap_timer->adjust(attotime::from_usec(50));
+		}
 		break;
 
 	case 5: // 815A
@@ -723,10 +976,13 @@ uint8_t ibm6580_state::floppy_r(offs_t offset)
 	switch (offset)
 	{
 	case 0: // 8150
-		// bit 4 -- ?? ready
-		// bit 5 -- mcu busy
-		// bit 6 -- ?? idle
-		data = 8 | BIT(m_mcuppi_c, 7) << 6 | (m_mcuppi_c & 0x20);
+		// bit 3 -- ready for wrap data
+		// bit 4 -- no interrupt pending (neither FDC nor MCU message)
+		// bit 5 -- command not yet taken by the MCU
+		// bit 6 -- no message from the MCU
+		data = 0x08 | (BIT(m_mcuppi_c, 7) << 6) | (m_mcuppi_c & 0x20);
+		if (!m_floppy_intrq && BIT(m_mcuppi_c, 7))
+			data |= 0x10;
 		break;
 
 	case 3: // 8156
@@ -766,7 +1022,7 @@ void ibm6580_state::ibm6580_io(address_map &map)
 	map.unmap_value_high();
 	map(0x0000, 0x0007).rw(m_pic8259, FUNC(pic8259_device::read), FUNC(pic8259_device::write)).umask16(0x00ff);
 	map(0x0008, 0x000f).w(FUNC(ibm6580_state::pic_latch_w));
-	map(0x0010, 0x0017).rw(m_ppi8255, FUNC(i8255_device::read), FUNC(i8255_device::write)).umask16(0x00ff);
+	map(0x0010, 0x0017).r(FUNC(ibm6580_state::ppi_r)).w(m_ppi8255, FUNC(i8255_device::write)).umask16(0x00ff);
 	map(0x0020, 0x003f).rw(m_dma8257, FUNC(i8257_device::read), FUNC(i8257_device::write)).umask16(0x00ff);
 	map(0x0040, 0x005f).rw(FUNC(ibm6580_state::p40_r), FUNC(ibm6580_state::p40_w)).umask16(0x00ff);
 	map(0x0060, 0x007f).w(FUNC(ibm6580_state::gate_open_w)).umask16(0xff);
@@ -797,26 +1053,34 @@ void ibm6580_state::mcu_io(address_map &map)
 
 uint32_t ibm6580_state::screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
 {
-	uint16_t sy=0,ma=25;
+	uint16_t sy=0;
 
 	uint8_t fg = 1, bg = 0;
 
 	for (uint8_t y = 0; y < 25; y++)
 	{
+		// video memory starts with a table of pointers to each row; bit 15 blanks the row
+		uint16_t const ma = m_p_videoram[y] & 0x7ff;
+		bool const blank = BIT(m_p_videoram[y], 15);
+
 		for (uint8_t ra = 0; ra < 16; ra++)
 		{
 			uint16_t *p = &bitmap.pix(sy++);
 
-			if (m_p_videoram[ma] & 0x100)
+			if (blank)
+			{
+				std::fill_n(p, 80 * 8, bg);
+			}
+			else if (m_p_videoram[ma] & 0x100)
 			{
 				// graphics mode
 				for (uint16_t x = ma; x < ma + 80; x++)
 				{
-					uint8_t const chr = m_p_videoram[x];
-					uint8_t const attr = m_p_videoram[x] >> 8;
+					uint8_t const chr = m_p_videoram[x & 0x7ff];
+					uint8_t const attr = m_p_videoram[x & 0x7ff] >> 8;
 					uint8_t gfx;
 
-					switch (ra >> 1)
+					switch ((x == ma) ? 8 : (ra >> 1)) // first word is only a control word
 					{
 					case 0:
 						gfx = gfx_expand[chr & 15];
@@ -849,10 +1113,11 @@ uint32_t ibm6580_state::screen_update(screen_device &screen, bitmap_ind16 &bitma
 			else
 			{
 				// text mode
+				bool eol = false;
 				for (uint16_t x = ma; x < ma + 80; x++)
 				{
-					uint8_t const chr = m_p_videoram[x];
-					uint8_t const attr = m_p_videoram[x] >> 8;
+					uint8_t const chr = m_p_videoram[x & 0x7ff];
+					uint8_t attr = m_p_videoram[x & 0x7ff] >> 8;
 					uint16_t ca = (chr<<4);
 					uint8_t gfx;
 
@@ -868,7 +1133,9 @@ uint32_t ibm6580_state::screen_update(screen_device &screen, bitmap_ind16 &bitma
 						ca |= (ra > 2) ? ra - 3 : 0;
 #endif
 
-					gfx = m_p_chargen[ca | ra];
+					gfx = eol ? 0 : m_p_chargen[ca | ra];
+					if (eol)
+						attr = 0;
 
 					// underline, cursor
 					if (((attr & 0x08) && (ra == 13)) || ((attr & 0x04) && (ra == 14)))
@@ -889,10 +1156,13 @@ uint32_t ibm6580_state::screen_update(screen_device &screen, bitmap_ind16 &bitma
 					{
 						*p++ = BIT(gfx, i) ? fg : bg;
 					}
+
+					// the rest of the row is blanked after an end of line mark
+					if (attr & 0x80)
+						eol = true;
 				}
 			}
 		}
-		ma+=80;
 	}
 	return 0;
 }
@@ -904,6 +1174,8 @@ void ibm6580_state::machine_start()
 
 	m_fdc->set_rate(500000); // FIXME: workaround
 
+	m_wrap_timer = timer_alloc(FUNC(ibm6580_state::wrap_play), this);
+
 	m_floppy[0].image = m_fdc->subdevice<floppy_connector>("0")->get_device();
 	m_floppy[1].image = m_fdc->subdevice<floppy_connector>("1")->get_device();
 
@@ -912,22 +1184,29 @@ void ibm6580_state::machine_start()
 
 void ibm6580_state::machine_reset()
 {
-	m_p40 = m_p4a = m_p50 = m_gate = m_ppi_c = m_led_state = 0;
-	m_mcu_p1 = m_mcu_p2 = 0;
+	m_p40 = m_p4a = m_gate = m_ppi_c = m_led_state = 0;
+	m_mcu_p1 = m_mcu_p2 = 0xff;
 	m_mcuppi_a = m_mcuppi_b = m_mcuppi_c = 0;
 	m_e000 = false;
 	m_kb_data_bit = false;
 	m_kb_clock = false;
 	m_kb_strobe = true;
+	m_kb_ppi_strobe = true;
 	m_kb_data = 0;
 
-	m_pit8253->set_clockin(0, 0.0);
+	m_pit8253->write_gate0(0);
+	m_timer_irq = false;
+	m_irq_test = 0;
 
 	m_p40 |= m_kbd->memory_record_r();
 
-	m_floppy[0].hdl = m_floppy[1].hdl = false;
+	m_wrap_mode = false;
+	m_wrap_timer->adjust(attotime::never);
+	m_wrap->stop();
 
-	m_fdc->set_floppy(m_drive[0]->get_device());
+	m_we = m_we_ack = false;
+
+	connect_drives();
 }
 
 static void dw_floppies(device_slot_interface &device)
@@ -945,10 +1224,11 @@ void ibm6580_state::ibm6580(machine_config &config)
 	// DMA tests need this
 	config.set_perfect_quantum(m_maincpu);
 
-	RAM(config, RAM_TAG).set_default_size("128K").set_extra_options("160K,192K,224K,256K,320K,384K");
+	RAM(config, RAM_TAG).set_default_size("256K").set_extra_options("128K,160K,192K,224K,320K,384K");
 
 	SCREEN(config, m_screen).set_color(rgb_t::green());
-	m_screen->set_raw(25_MHz_XTAL / 2, 833, 0, 640, 428, 0, 400);
+	// interlaced, 15 kHz horizontal and 70 Hz field rate.  derived from the limits used by the power-on test.
+	m_screen->set_raw(25_MHz_XTAL, H_TOTAL, 0, 640, V_TOTAL, 0, V_VISIBLE);
 	m_screen->set_screen_update(FUNC(ibm6580_state::screen_update));
 	m_screen->set_palette("palette");
 	m_screen->screen_vblank().set(FUNC(ibm6580_state::vblank_w));
@@ -968,7 +1248,8 @@ void ibm6580_state::ibm6580(machine_config &config)
 	m_ppi8255->tri_pc_callback().set_constant(0);
 
 	PIT8253(config, m_pit8253);
-	m_pit8253->out_handler<0>().set([this] (int state) { m_p40 = (m_p40 & ~1) | state; });
+	m_pit8253->set_clk<0>(14.7456_MHz_XTAL / 120); // derived from the limits used by the power-on test
+	m_pit8253->out_handler<0>().set(FUNC(ibm6580_state::timer_w));
 
 	DW_KEYBOARD(config, m_kbd);
 	m_kbd->out_data_handler().set(FUNC(ibm6580_state::kb_data_w));
@@ -982,6 +1263,7 @@ void ibm6580_state::ibm6580(machine_config &config)
 	m_dma8257->out_memw_cb().set(FUNC(ibm6580_state::memory_write_byte));
 	m_dma8257->in_ior_cb<0>().set(m_fdc, FUNC(upd765a_device::dma_r));
 	m_dma8257->out_iow_cb<0>().set(m_fdc, FUNC(upd765a_device::dma_w));
+	m_dma8257->verify_cb<0>().set(m_fdc, FUNC(upd765a_device::dma_r)); // Textpack verifies formatted tracks this way
 
 	i8251_device &upd8251a(I8251(config, "upd8251a"));
 	upd8251a.txd_handler().set("rs232a", FUNC(rs232_port_device::write_txd));
@@ -1009,26 +1291,54 @@ void ibm6580_state::ibm6580(machine_config &config)
 
 	// floppy adapter card (in the drive)
 
-	I8048(config, m_mcu, 24_MHz_XTAL / 6); // XTAL divisor unknown
+	I8048(config, m_mcu, 24_MHz_XTAL / 4); // divisor derived from the firmware's drive speed limits
 	m_mcu->set_addrmap(AS_PROGRAM, &ibm6580_state::mcu_mem);
 	m_mcu->set_addrmap(AS_IO, &ibm6580_state::mcu_io);
-	m_mcu->p1_in_cb().set([this] () {
-		return (m_mcu_p1 & ~0x18) |
-			(!m_floppy[0].image->idx_r() << 3) | (!m_floppy[1].image->idx_r() << 4);
+	m_mcu->p1_in_cb().set([this] () -> uint8_t
+	{
+		if (m_wrap_mode)
+			return m_mcu_p1;
+		// bits 3,4 - index (active low); bits 5,6 - high if the drive is missing.  The firmware also
+		// expects bits 5,6 to be high while the write or erase current is on.
+		bool const writing = m_we || !BIT(m_mcu_p2, 2);
+		uint8_t data = 0xff;
+		for (int i = 0; i < 2; i++)
+			if (m_floppy[i].image)
+				data &= ~((m_floppy[i].image->idx_r() ? 0x08 : 0) << i) & ~(writing ? 0 : (0x20 << i));
+		return data;
 	});
-	m_mcu->p1_out_cb().set([this] (uint8_t data) { m_mcu_p1 = data; });
+	m_mcu->p2_out_cb().set([this] (uint8_t data)
+	{
+		m_mcu_p2 = data;
+		if (write_gate() != bool(BIT(data, 2)))
+			m_we_ack = write_gate();
+		update_mcu_irq();
+	});
+	m_mcu->t0_in_cb().set([this] () { return int(write_gate()); });
+	m_mcu->p1_out_cb().set(FUNC(ibm6580_state::mcu_p1_w));
 
 	I8255(config, m_mcuppi);
 	m_mcuppi->in_pa_callback().set([this] () { LOGDBG("MCU PPI read A: %02X\n", m_mcuppi_a); return m_mcuppi_a; });
-	m_mcuppi->out_pb_callback().set([this] (uint8_t data) { m_mcuppi_b = data; });
+	m_mcuppi->out_pb_callback().set(FUNC(ibm6580_state::mcuppi_b_w));
 	m_mcuppi->out_pc_callback().set(FUNC(ibm6580_state::mcuppi_c_w));
 
 	// NEC D765D.   READY and SELECT likely not connected.   SEEK, STEP and DIR likely connected to MCU.
 	UPD765A(config, m_fdc, 24_MHz_XTAL / 3, false, false);
-	m_fdc->intrq_wr_callback().set([this] (bool state) { m_floppy_intrq = state; });
+	m_fdc->intrq_wr_callback().set([this] (int state)
+	{
+		m_floppy_intrq = state;
+		update_irqs();
+	});
+	m_fdc->we_wr_callback().set([this] (int state)
+	{
+		m_we = state;
+		update_mcu_irq();
+	});
 	m_fdc->drq_wr_callback().set(m_dma8257, FUNC(i8257_device::dreq0_w));
 	FLOPPY_CONNECTOR(config, m_drive[0], dw_floppies, "8sssd", floppy_image_device::default_mfm_floppy_formats);
 	FLOPPY_CONNECTOR(config, m_drive[1], dw_floppies, "8sssd", floppy_image_device::default_mfm_floppy_formats);
+
+	DW_WRAP_DRIVE(config, m_wrap);
 
 	SOFTWARE_LIST(config, "flop_list").set_original("ibm6580");
 }
@@ -1041,19 +1351,6 @@ ROM_START( ibm6580 )
 	ROM_SYSTEM_BIOS(0, "old", "old bios - 1981")
 	ROMX_LOAD("8493823_8k.bin", 0x0001, 0x2000, CRC(aa5524c0) SHA1(9938f2a82828b17966cb0be7fdbf73803c1f10d3), ROM_SKIP(1) | ROM_BIOS(0))
 	ROMX_LOAD("8493822_8k.bin", 0x0000, 0x2000, CRC(90e7e73a) SHA1(d3ee7a4d2cb8f4920b5d95e8c7f4fef06599d24e), ROM_SKIP(1) | ROM_BIOS(0))
-
-	// disable halts in video test
-	ROM_FILL(0x501,1,0x90)
-	ROM_FILL(0x51b,1,0x90)
-	ROM_FILL(0x52f,1,0x90)
-	ROM_FILL(0x587,1,0x90)
-	ROM_FILL(0x5a0,1,0x90)
-	ROM_FILL(0x5a6,1,0x90)
-	ROM_FILL(0x5f4,1,0x90)
-	ROM_FILL(0x609,1,0x90)
-
-	// disable rom checksum halt
-	ROM_FILL(0x2027,1,0x01)
 
 	ROM_SYSTEM_BIOS(1, "new", "new bios - 1983?")
 	// was downloaded via DDT86
@@ -1071,4 +1368,4 @@ ROM_END
 /* Driver */
 
 /*    YEAR  NAME     PARENT  COMPAT  MACHINE  INPUT  CLASS          INIT        COMPANY  FULLNAME                  FLAGS */
-COMP( 1980, ibm6580, 0,      0,      ibm6580, 0,     ibm6580_state, empty_init, "IBM",   "IBM 6580 Displaywriter", MACHINE_NO_SOUND | MACHINE_NOT_WORKING)
+COMP( 1980, ibm6580, 0,      0,      ibm6580, 0,     ibm6580_state, empty_init, "IBM",   "IBM 6580 Displaywriter", MACHINE_NO_SOUND)

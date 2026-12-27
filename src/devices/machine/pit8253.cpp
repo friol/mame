@@ -500,6 +500,10 @@ void pit_counter_device::simulate(int64_t elapsed_cycles)
 			/* Gate low or mode control write forces output high */
 			set_output(1);
 			cycles_to_output = CYCLES_NEVER;
+
+			/* Gate low only stops counting, a new count is still loaded */
+			if (m_phase == 1)
+				load_counter_value();
 		}
 		else
 		{
