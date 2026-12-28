@@ -148,6 +148,7 @@ using util::BIT;
 #include "cpu/nios2/nios2dasm.h"
 #include "cpu/nova/novadasm.h"
 #include "cpu/ns32000/ns32000d.h"
+#include "cpu/ns405/ns405d.h"
 #include "cpu/nuon/nuondasm.h"
 #include "cpu/olms66k/nx8dasm.h"
 #include "cpu/pace/pacedasm.h"
@@ -605,6 +606,7 @@ static const dasm_table_entry dasm_table[] =
 	{ "nios2",           le,  0, []() -> util::disasm_interface * { return new nios2_disassembler; } },
 	{ "nova",            be, -1, []() -> util::disasm_interface * { return new nova_disassembler; } },
 	{ "ns32000",         le,  0, []() -> util::disasm_interface * { return new ns32000_disassembler; } },
+	{ "ns405",           le,  0, []() -> util::disasm_interface * { return new ns405_disassembler; } },
 	{ "ns32532",         le,  0, []() -> util::disasm_interface * { return new ns32000_disassembler(ns32000_disassembler::model::ns32532); } },
 	{ "nuon",            be,  0, []() -> util::disasm_interface * { return new nuon_disassembler; } },
 	{ "nsc8105",         be,  0, []() -> util::disasm_interface * { return new m680x_disassembler(8105); } },

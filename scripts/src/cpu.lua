@@ -3903,6 +3903,23 @@ if opt_tool(CPUS, "DSPV") then
 end
 
 --------------------------------------------------
+--  National Semiconductor NS405 Terminal Management Processor
+--@src/devices/cpu/ns405/ns405.h,CPUS["NS405"] = true
+--------------------------------------------------
+
+if CPUS["NS405"] then
+	files {
+		MAME_DIR .. "src/devices/cpu/ns405/ns405.cpp",
+		MAME_DIR .. "src/devices/cpu/ns405/ns405.h",
+	}
+end
+
+if opt_tool(CPUS, "NS405") then
+	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/ns405/ns405d.cpp")
+	table.insert(disasm_files , MAME_DIR .. "src/devices/cpu/ns405/ns405d.h")
+end
+
+--------------------------------------------------
 --  National Semiconductor NS32000 series
 --@src/devices/cpu/ns32000/ns32000.h,CPUS["NS32000"] = true
 --------------------------------------------------
