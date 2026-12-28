@@ -35,7 +35,6 @@
     TODO:
     - a few keys are still unidentified
     - printer mechanism
-    - move the DS80C320 additions to the CPU core, and complete them
     - attribute bits other than the character generator page
     - CRTC clock is unverified
     - beeper
@@ -47,12 +46,10 @@
 #include "bus/rs232/hlemouse.h"
 #include "bus/rs232/rs232.h"
 #include "cpu/mcs51/i80c52.h"
-#include "cpu/mcs51/mcs51dasm.h"
 #include "imagedev/floppy.h"
 #include "machine/upd765.h"
 #include "video/mc6845.h"
 
-#include "diserial.h"
 #include "screen.h"
 
 #define VERBOSE (0)
@@ -60,147 +57,6 @@
 
 
 namespace {
-
-//**************************************************************************
-//  DS80C320 WITH SECOND SERIAL PORT
-//**************************************************************************
-
-// The CPU core treats the DS80C320 as a plain 80C52.  This adds what the
-// firmware relies on: the receiver of the second serial port (mode 1, clocked
-// by timer 1) and four clocks per machine cycle, with the timers and the first
-// serial port still running at a twelfth of the clock.  Instruction timings are
-// those of the 8051, so they are only approximate.
-class pwp5500_cpu_device : public i80c52_device, public device_serial_interface
-{
-public:
-	pwp5500_cpu_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock);
-
-protected:
-	virtual void device_start() override ATTR_COLD;
-	virtual void device_reset() override ATTR_COLD;
-
-	virtual u64 execute_clocks_to_cycles(u64 clocks) const noexcept override { return (clocks + 4 - 1) / 4; }
-	virtual u64 execute_cycles_to_clocks(u64 cycles) const noexcept override { return cycles * 4; }
-
-	virtual std::unique_ptr<util::disasm_interface> create_disassembler() override { return std::make_unique<ds80c320_disassembler>(); }
-
-	virtual void rcv_complete() override;
-
-	virtual void sfr_map(address_map &map) override ATTR_COLD;
-	virtual void irqs_complete_and_mask(u16 &ints, u16 int_mask) override;
-	virtual u16 interrupt_mask() override;
-	virtual void update_peripherals() override;
-
-private:
-	u8 scon1_r() { return m_scon1; }
-	void scon1_w(u8 data);
-	u8 sbuf1_r() { return m_sbuf1; }
-	void sbuf1_w(u8 data);
-
-	u8 m_scon1 = 0;
-	u8 m_sbuf1 = 0;
-	u8 m_prescaler = 0;
-	u32 m_baud_divider = 0;
-};
-
-} // anonymous namespace
-
-DEFINE_DEVICE_TYPE_PRIVATE(PWP5500_CPU, pwp5500_cpu_device, pwp5500_cpu_device, "pwp5500_cpu", "Dallas DS80C320 HSM (PWP 5500)")
-
-namespace {
-
-pwp5500_cpu_device::pwp5500_cpu_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock) :
-	i80c52_device(mconfig, PWP5500_CPU, tag, owner, clock, 0),
-	device_serial_interface(mconfig, *this)
-{
-	m_num_interrupts = 8;
-}
-
-void pwp5500_cpu_device::device_start()
-{
-	i80c52_device::device_start();
-
-	set_data_frame(1, 8, PARITY_NONE, STOP_BITS_1);
-
-	save_item(NAME(m_scon1));
-	save_item(NAME(m_sbuf1));
-	save_item(NAME(m_prescaler));
-	save_item(NAME(m_baud_divider));
-}
-
-void pwp5500_cpu_device::device_reset()
-{
-	i80c52_device::device_reset();
-
-	m_scon1 = 0;
-	m_prescaler = 0;
-	m_baud_divider = 0;
-	receive_register_reset();
-	set_rcv_rate(attotime::never);
-}
-
-void pwp5500_cpu_device::sfr_map(address_map &map)
-{
-	i80c52_device::sfr_map(map);
-	map(0xc0, 0xc0).rw(FUNC(pwp5500_cpu_device::scon1_r), FUNC(pwp5500_cpu_device::scon1_w));
-	map(0xc1, 0xc1).rw(FUNC(pwp5500_cpu_device::sbuf1_r), FUNC(pwp5500_cpu_device::sbuf1_w));
-}
-
-void pwp5500_cpu_device::scon1_w(u8 data)
-{
-	m_scon1 = data;
-
-	// REN enables the receiver; timer 1 is in auto-reload mode, SMOD_1 is 0
-	u32 const divider = BIT(data, 4) ? (12 * 32 * (0x100 - th1_r())) : 0;
-	if (divider != m_baud_divider)
-	{
-		m_baud_divider = divider;
-		receive_register_reset();
-		set_rcv_rate(clock(), divider);
-	}
-}
-
-void pwp5500_cpu_device::sbuf1_w(u8 data)
-{
-	// the transmitter is not connected: just complete at once
-	m_scon1 |= 0x02;
-}
-
-void pwp5500_cpu_device::rcv_complete()
-{
-	receive_register_extract();
-
-	// a byte received while the previous one is still unread is lost
-	if (!BIT(m_scon1, 0))
-	{
-		m_sbuf1 = get_received_char();
-		m_scon1 |= 0x01;
-	}
-}
-
-void pwp5500_cpu_device::irqs_complete_and_mask(u16 &ints, u16 int_mask)
-{
-	// vector 0x3b
-	if (m_scon1 & 0x03)
-		ints |= 1 << 7;
-	i80c52_device::irqs_complete_and_mask(ints, int_mask);
-}
-
-u16 pwp5500_cpu_device::interrupt_mask()
-{
-	// bit 6 of IE is ES1, bit 7 is the global enable
-	return BIT(m_ie, 7) ? ((m_ie & 0x3f) | (BIT(m_ie, 6) << 7)) : 0;
-}
-
-void pwp5500_cpu_device::update_peripherals()
-{
-	if (++m_prescaler >= 3)
-	{
-		m_prescaler = 0;
-		i80c52_device::update_peripherals();
-	}
-}
-
 
 //**************************************************************************
 //  DRIVER STATE
@@ -242,7 +98,7 @@ protected:
 	virtual void machine_reset() override ATTR_COLD;
 
 private:
-	required_device<pwp5500_cpu_device> m_maincpu;
+	required_device<ds80c320_device> m_maincpu;
 	required_device<hd6845s_device> m_crtc;
 	required_device<wd37c65c_device> m_fdc;
 	required_device<rs232_port_device> m_mouse;
@@ -759,7 +615,7 @@ static void mouse_devices(device_slot_interface &device)
 
 void pwp5500_state::pwp5500(machine_config &config)
 {
-	PWP5500_CPU(config, m_maincpu, XTAL(12'000'000)); // DS80C320, clock deduced from the baud rate
+	DS80C320(config, m_maincpu, XTAL(12'000'000)); // clock deduced from the baud rate
 	m_maincpu->set_addrmap(AS_PROGRAM, &pwp5500_state::program_map);
 	m_maincpu->set_addrmap(AS_DATA, &pwp5500_state::data_map);
 	m_maincpu->port_in_cb<1>().set(FUNC(pwp5500_state::p1_r));
@@ -768,7 +624,7 @@ void pwp5500_state::pwp5500(machine_config &config)
 	m_maincpu->port_out_cb<3>().set(FUNC(pwp5500_state::p3_w));
 
 	RS232_PORT(config, m_mouse, mouse_devices, "msmouse");
-	m_mouse->rxd_handler().set(m_maincpu, FUNC(pwp5500_cpu_device::rx_w));
+	m_mouse->rxd_handler().set(m_maincpu, FUNC(ds80c320_device::rx_w));
 
 	screen_device &screen(SCREEN(config, "screen")); // paper white monitor
 	screen.set_raw(XTAL(18'000'000), 103 * 8, 0, 80 * 8, 365, 0, 24 * 14); // unverified
