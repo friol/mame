@@ -315,6 +315,7 @@ private:
 	required_shared_ptr<uint32_t> m_adsp_internal_program_ram;
 	required_shared_ptr<uint32_t> m_gsp_dram;
 	required_shared_ptr<uint32_t> m_gsp_vram;
+	required_region_ptr<uint16_t> m_texture;
 	required_ioport_array<8> m_adc8;
 	required_ioport_array<4> m_adc12;
 
@@ -343,6 +344,31 @@ private:
 	bool m_sport_busy = false;
 
 	uint8_t m_dsp_buffer = 0;
+
+	// 3D engine
+	struct vertex
+	{
+		double y;
+		double w;           // 1/z
+		double u, v;        // 0x40 per texel, plus 0x40
+		double color[3];    // 0-ffff
+	};
+
+	struct edge
+	{
+		int32_t x;          // 16.16
+		int32_t dxdy;
+		uint8_t from, to;   // vertices at the ends
+	};
+
+	uint16_t m_fifo_latch = 0;
+	uint32_t m_tgs_command[16]{};
+	uint8_t m_tgs_count = 0;
+	uint32_t m_tgs_regs[3]{};
+	bool m_tgs_textured = false;
+	vertex m_tgs_vertex[8]{};
+	edge m_tgs_edge[2]{};
+
 	emu_timer *m_swap_timer = nullptr;
 	uint8_t m_adc_latch = 0;
 	uint16_t m_adc12_data = 0;
@@ -357,6 +383,11 @@ private:
 	template<int Chip> void dsp32c_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	template<int Chip> uint32_t dsp32c_r(offs_t offset, uint32_t mem_mask = ~0);
 	void dsp_buffer_w(uint32_t data);
+	void dsp_fifo_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
+	void tgs_reset();
+	void tgs_execute();
+	void tgs_load_edge(int which, uint32_t x, uint32_t dxdy, uint8_t from, uint8_t to);
+	void tgs_draw_trapezoid(int y, int height);
 	void vblank_w(int state);
 	TIMER_CALLBACK_MEMBER(swap_buffers);
 	void host_gsp_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
@@ -449,6 +480,7 @@ metalmx_side_device::metalmx_side_device(const machine_config &mconfig, const ch
 	m_adsp_internal_program_ram(*this, "adsp_intprog"),
 	m_gsp_dram(*this, "gsp_dram"),
 	m_gsp_vram(*this, "gsp_vram"),
+	m_texture(*this, ":tex"),
 	m_adc8(*this, "ADC8.%u", 0U),
 	m_adc12(*this, "ADC12.%u", 0U),
 	m_net_tx_cb(*this)
@@ -473,6 +505,208 @@ TMS340X0_SCANLINE_IND16_CB_MEMBER(metalmx_side_device::scanline_update)
 		uint32_t const data = m_gsp_vram[address++ & 0x3ffff];
 		*dest++ = data & 0xffff;
 		*dest++ = data >> 16;
+	}
+}
+
+
+/*************************************
+ *
+ *  3D engine
+ *
+ *************************************/
+
+// The DSPs do all of the geometry, including the slopes of the edges, and send commands through
+// a FIFO. The engine fills trapezoids in the hidden page of the frame buffer of the GSP, which
+// has already drawn the background, and will draw the text later. There is no depth buffer: the
+// DSPs sort the polygons.
+//
+// Commands are 32 bits wide, with the number of data words that follow in bits 16-19:
+//
+//  0080rrrr  write register r (one data word)
+//            0 = bit 0: drawing enable?, bit 5: page to draw to
+//            1 = texture: bits 0-7: Y / 32, bits 8-11: width, bits 12-15: height (0x400 >> n)
+//            2 = texture X
+//  1xxxabcd  draw a trapezoid: start line and height, then the edges, and an unknown value for
+//            each edge if they have a 1/z
+//            bit 24 = new right edge, bit 25 = new left edge, bit 26 = edges have a 1/z
+//            a-b, c-d = vertices at the ends of the left and right edge (bit 3 of a is always set)
+//  2010xxxx  mode: bit 13 = texture enable
+//  2813000n  vertex n: Y, color
+//  2912xxxx  ? (always fffe, might be the transparent color)
+//  2a13xxxx  ? (always 512 x 512, might be the scale of the texture coordinates)
+//  2c16000n  vertex n: Y, 1/z, ?, texture coordinates, color
+//  4010xxxx  ? (sent in groups, probably to flush the pipeline)
+
+void metalmx_side_device::dsp_fifo_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	// the DSP always writes the lower half first
+	if (ACCESSING_BITS_0_15)
+		m_fifo_latch = data;
+	if (!ACCESSING_BITS_16_31)
+		return;
+
+	m_tgs_command[m_tgs_count++] = (data & 0xffff0000) | m_fifo_latch;
+
+	int const length = (BIT(m_tgs_command[0], 16, 16) == 0x0080) ? 1 : BIT(m_tgs_command[0], 16, 4);
+	if (m_tgs_count > length)
+	{
+		tgs_execute();
+		m_tgs_count = 0;
+	}
+}
+
+void metalmx_side_device::tgs_reset()
+{
+	m_tgs_count = 0;
+	m_tgs_textured = false;
+	std::fill(std::begin(m_tgs_regs), std::end(m_tgs_regs), 0);
+	std::fill(std::begin(m_tgs_vertex), std::end(m_tgs_vertex), vertex{ });
+	std::fill(std::begin(m_tgs_edge), std::end(m_tgs_edge), edge{ });
+}
+
+void metalmx_side_device::tgs_execute()
+{
+	uint32_t const command = m_tgs_command[0];
+	uint32_t const *const data = &m_tgs_command[1];
+
+	switch (command >> 16)
+	{
+	case 0x0080:
+		if (BIT(command, 0, 16) < std::size(m_tgs_regs))
+			m_tgs_regs[BIT(command, 0, 16)] = data[0];
+		else
+			logerror("3D engine: write to unknown register %04x = %08x\n", BIT(command, 0, 16), data[0]);
+		break;
+
+	case 0x1116: case 0x1216: case 0x131a:
+	case 0x1519: case 0x1619: case 0x171f:
+		{
+			uint32_t const *src = &data[1];
+			int const edge_length = BIT(command, 26) ? 6 : 4;
+			if (BIT(command, 25))
+			{
+				tgs_load_edge(0, src[0], src[1], BIT(command, 12, 3), BIT(command, 8, 3));
+				src += edge_length;
+			}
+			if (BIT(command, 24))
+				tgs_load_edge(1, src[0], src[1], BIT(command, 4, 3), BIT(command, 0, 3));
+			tgs_draw_trapezoid(data[0] >> 16, data[0] & 0xffff);
+		}
+		break;
+
+	case 0x2010:
+		m_tgs_textured = BIT(command, 13);
+		break;
+
+	case 0x2813:
+	case 0x2c16:
+		{
+			vertex &v = m_tgs_vertex[command & 7];
+			bool const perspective = BIT(command, 26);
+			uint32_t const *const color = &data[perspective ? 4 : 1];
+			v.y = data[0] / 65536.0;
+			v.w = perspective ? (data[1] / 65536.0) : 1.0;
+			v.u = perspective ? (data[3] >> 16) : 0;
+			v.v = perspective ? (data[3] & 0xffff) : 0;
+			v.color[0] = color[0] & 0xffff;
+			v.color[1] = color[0] >> 16;
+			v.color[2] = color[1] >> 16;
+		}
+		break;
+
+	case 0x2912:
+	case 0x2a13:
+	case 0x4010:
+		break;
+
+	default:
+		logerror("3D engine: unknown command %08x\n", command);
+		break;
+	}
+}
+
+void metalmx_side_device::tgs_load_edge(int which, uint32_t x, uint32_t dxdy, uint8_t from, uint8_t to)
+{
+	edge &e = m_tgs_edge[which];
+	e.x = x;
+	e.dxdy = dxdy;
+	e.from = from;
+	e.to = to;
+
+	// the fraction goes from just above 0 up to 1, so 0 really means 1
+	if (!(dxdy & 0xffff))
+		e.dxdy += 0x10000;
+}
+
+void metalmx_side_device::tgs_draw_trapezoid(int y, int height)
+{
+	// parameters that are linear on the screen
+	enum { W, U, V, R, G, B, PARAMS };
+
+	auto const edge_params =
+			[this] (edge const &e, int line, double (&result)[PARAMS])
+			{
+				vertex const &a = m_tgs_vertex[e.from];
+				vertex const &b = m_tgs_vertex[e.to];
+				double const t = (b.y != a.y) ? std::clamp((line - a.y) / (b.y - a.y), 0.0, 1.0) : 0.0;
+				auto const lerp = [t] (double from, double to) { return from + (to - from) * t; };
+				result[W] = lerp(a.w, b.w);
+				result[U] = lerp(a.u * a.w, b.u * b.w);
+				result[V] = lerp(a.v * a.w, b.v * b.w);
+				for (int i = 0; i < 3; i++)
+					result[R + i] = lerp(a.color[i], b.color[i]);
+			};
+
+	int const tex_width_mask = (0x400 >> BIT(m_tgs_regs[1], 8, 4)) - 1;
+	int const tex_height_mask = (0x400 >> BIT(m_tgs_regs[1], 12, 4)) - 1;
+	int const tex_x = m_tgs_regs[2];
+	int const tex_y = BIT(m_tgs_regs[1], 0, 8) << 5;
+	uint32_t *const page = &m_gsp_vram[BIT(m_tgs_regs[0], 5) ? 0x20000 : 0];
+
+	edge &left = m_tgs_edge[0];
+	edge &right = m_tgs_edge[1];
+	for (int line = y; line < y + height; line++, left.x += left.dxdy, right.x += right.dxdy)
+	{
+		// the pixels under the edges themselves are not drawn
+		int const x0 = (left.x >> 16) + 1;
+		int const x1 = (right.x >> 16) - 1;
+		if (line >= 512 || x1 < x0)
+			continue;
+
+		double param[PARAMS], end[PARAMS], step[PARAMS];
+		edge_params(left, line, param);
+		edge_params(right, line, end);
+		int const start = (std::max)(x0, 0);
+		for (int i = 0; i < PARAMS; i++)
+		{
+			step[i] = (end[i] - param[i]) / (std::max)(x1 - x0, 1);
+			param[i] += step[i] * (start - x0);
+		}
+
+		for (int x = start; x <= (std::min)(x1, 511); x++)
+		{
+			uint16_t texel = 0xffff;
+			if (m_tgs_textured && param[W] > 0)
+			{
+				int const u = (int(param[U] / param[W]) - 0x40) >> 6;
+				int const v = (int(param[V] / param[W]) - 0x40) >> 6;
+				texel = m_texture[(((tex_y + (v & tex_height_mask)) & 0x7ff) << 11) | ((tex_x + (u & tex_width_mask)) & 0x7ff)];
+			}
+
+			// white is transparent in textures
+			if (!m_tgs_textured || texel != 0xffff)
+			{
+				uint32_t const r = (BIT(texel, 11, 5) * uint32_t(param[R]) + 0x7fff) >> 16;
+				uint32_t const g = (BIT(texel, 5, 6) * uint32_t(param[G]) + 0x7fff) >> 16;
+				uint32_t const b = (BIT(texel, 0, 5) * uint32_t(param[B]) + 0x7fff) >> 16;
+				uint32_t const color = (r << 11) | (g << 5) | b;
+				uint32_t &dest = page[(line << 8) | (x >> 1)];
+				dest = BIT(x, 0) ? ((dest & 0x0000ffff) | (color << 16)) : ((dest & 0xffff0000) | color);
+			}
+
+			for (int i = 0; i < PARAMS; i++)
+				param[i] += step[i];
+		}
 	}
 }
 
@@ -1166,8 +1400,8 @@ void metalmx_side_device::dsp32c_1_map(address_map &map)
 	map(0x700000, 0x700003).nopw();    // LEDs?
 	map(0xa00000, 0xa00003).lr32(NAME([this] () -> uint32_t { return BIT(m_dsp_buffer, 0); }));
 	map(0xb00000, 0xb00003).lr32(NAME([this] () -> uint32_t { return BIT(m_dsp_buffer, 1); }));
-	map(0xc00000, 0xc00003).ram();         // FIFO?
-	map(0xf00000, 0xffffff).ram();         // 3D registers
+	map(0xc00000, 0xc00003).w(FUNC(metalmx_side_device::dsp_fifo_w));
+	map(0xf00000, 0xffffff).ram();         // on-chip RAM is at the top
 }
 
 /*************************************
@@ -1185,8 +1419,8 @@ void metalmx_side_device::dsp32c_2_map(address_map &map)
 	map(0x700000, 0x700003).nopw();    // LEDs?
 	map(0xa00000, 0xa00003).lr32(NAME([this] () -> uint32_t { return BIT(m_dsp_buffer, 0); }));
 	map(0xb00000, 0xb00003).lr32(NAME([this] () -> uint32_t { return BIT(m_dsp_buffer, 1); }));
-	map(0xc00000, 0xc00003).ram();         // FIFO?
-	map(0xf00000, 0xffffff).ram();         // 3D registers
+	map(0xc00000, 0xc00003).w(FUNC(metalmx_side_device::dsp_fifo_w));
+	map(0xf00000, 0xffffff).ram();         // on-chip RAM is at the top
 }
 
 
@@ -1434,6 +1668,20 @@ void metalmx_side_device::device_start()
 	save_item(NAME(m_sport_tx_full));
 	save_item(NAME(m_sport_busy));
 	save_item(NAME(m_dsp_buffer));
+	save_item(NAME(m_fifo_latch));
+	save_item(NAME(m_tgs_command));
+	save_item(NAME(m_tgs_count));
+	save_item(NAME(m_tgs_regs));
+	save_item(NAME(m_tgs_textured));
+	save_item(STRUCT_MEMBER(m_tgs_vertex, y));
+	save_item(STRUCT_MEMBER(m_tgs_vertex, w));
+	save_item(STRUCT_MEMBER(m_tgs_vertex, u));
+	save_item(STRUCT_MEMBER(m_tgs_vertex, v));
+	save_item(STRUCT_MEMBER(m_tgs_vertex, color));
+	save_item(STRUCT_MEMBER(m_tgs_edge, x));
+	save_item(STRUCT_MEMBER(m_tgs_edge, dxdy));
+	save_item(STRUCT_MEMBER(m_tgs_edge, from));
+	save_item(STRUCT_MEMBER(m_tgs_edge, to));
 	save_item(NAME(m_adc_latch));
 	save_item(NAME(m_adc12_data));
 	save_item(NAME(m_timer_latch));
@@ -1452,6 +1700,7 @@ void metalmx_side_device::device_reset_after_children()
 	m_adc_latch = 0;
 	m_timer_latch = 0;
 	m_dsp_buffer = dsp_buffer_idle();
+	tgs_reset();
 	adsp_peripheral_reset();
 	adsp_boot(0);
 }
@@ -1560,7 +1809,7 @@ ROM_START( metalmx )
 /* ------------------------------------------------
     TGS A051985
 -------------------------------------------------*/
-	ROM_REGION( 0x800000, "tex", 0 )
+	ROM_REGION16_LE( 0x800000, "tex", 0 )
 	ROM_LOAD16_BYTE( "tex0h.bin", 0x000001, 0x80000, CRC(b4dc459e) SHA1(cd2c6616951bdedeb5bb0c81179b4eee42ed5148) )
 	ROM_LOAD16_BYTE( "tex0l.bin", 0x000000, 0x80000, CRC(370f9dca) SHA1(e26633f0f78f821fc59d8070ad927507f33d04d2) )
 	ROM_LOAD16_BYTE( "tex1h.bin", 0x100001, 0x80000, CRC(e9224c54) SHA1(741f34cfad23d54c5bb70536489d661e7a505812) )
