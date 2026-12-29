@@ -1154,6 +1154,18 @@ end
 
 --------------------------------------------------
 --
+--@src/devices/video/ncr7250.h,VIDEOS["NCR7250"] = true
+--------------------------------------------------
+
+if VIDEOS["NCR7250"] then
+	files {
+		MAME_DIR .. "src/devices/video/ncr7250.cpp",
+		MAME_DIR .. "src/devices/video/ncr7250.h",
+	}
+end
+
+--------------------------------------------------
+--
 --@src/devices/video/nt7534.h,VIDEOS["NT7534"] = true
 --------------------------------------------------
 

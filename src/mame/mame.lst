@@ -38045,6 +38045,12 @@ pvelo1
 @source:philips/vg5k.cpp
 vg5k
 
+@source:philips/videowriter.cpp
+vw250f
+vwriter
+vwriternl
+vwriternla
+
 @source:philips/yes.cpp
 yes
 
