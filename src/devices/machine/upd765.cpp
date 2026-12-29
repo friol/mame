@@ -48,6 +48,7 @@ DEFINE_DEVICE_TYPE(I8272A,         i8272a_device,         "i8272a",         "Int
 DEFINE_DEVICE_TYPE(UPD72065,       upd72065_device,       "upd72065",       "NEC uPD72065 FDC")
 DEFINE_DEVICE_TYPE(UPD72066,       upd72066_device,       "upd72066",       "NEC uPD72066 FDC")
 DEFINE_DEVICE_TYPE(UPD72067,       upd72067_device,       "upd72067",       "NEC uPD72067 FDC")
+DEFINE_DEVICE_TYPE(UPD72068,       upd72068_device,       "upd72068",       "NEC uPD72068 FDC")
 DEFINE_DEVICE_TYPE(UPD72069,       upd72069_device,       "upd72069",       "NEC uPD72069 FDC")
 DEFINE_DEVICE_TYPE(I82072,         i82072_device,         "i82072",         "Intel 82072 FDC")
 DEFINE_DEVICE_TYPE(FDC9266,        fdc9266_device,        "fdc9266",        "SMC FDC9266 FDC")
@@ -2999,7 +3000,15 @@ upd72067_device::upd72067_device(const machine_config &mconfig, const char *tag,
 	select_multiplexed = false;
 }
 
-upd72069_device::upd72069_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) : upd72065_device(mconfig, UPD72069, tag, owner, clock)
+upd72069_device::upd72069_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) : upd72069_device(mconfig, UPD72069, tag, owner, clock)
+{
+}
+
+upd72068_device::upd72068_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) : upd72069_device(mconfig, UPD72068, tag, owner, clock)
+{
+}
+
+upd72069_device::upd72069_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock) : upd72065_device(mconfig, type, tag, owner, clock)
 {
 	ready_polled = true;
 	ready_connected = true;
@@ -3627,6 +3636,16 @@ void upd72069_device::auxcmd_w(uint8_t data)
 		result_pos = 1;
 		break;
 	}
+}
+
+void upd72068_device::auxcmd_w(uint8_t data)
+{
+	// The Sharp FW-600 sends the whole SPECIFY command (03 EF 09) through the auxiliary command register,
+	// and relies on it to select non-DMA mode.
+	if((main_phase == PHASE_CMD) && (command_pos || (data == 0x03)))
+		fifo_w(data);
+	else
+		upd72069_device::auxcmd_w(data);
 }
 
 

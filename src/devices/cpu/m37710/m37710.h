@@ -120,6 +120,11 @@ public:
 	auto p9_out_cb() { return m_port_out_cb[9].bind(); }
 	auto p10_in_cb() { return m_port_in_cb[10].bind(); }
 	auto p10_out_cb() { return m_port_out_cb[10].bind(); }
+	// DMAREQ pins (M37720 only), nonzero = asserted. Takes effect immediately, so a peripheral
+	// can release the request while it is being accessed by the DMA controller.
+	template <unsigned N> void dmareq_w(int state) { static_assert(N < 4); set_dmareq(N, state); }
+
+	template <unsigned N> auto ta_out_cb() { static_assert(N < 5); return m_ta_out_cb[N].bind(); }
 	auto an0_cb() { return m_analog_cb[0].bind(); }
 	auto an1_cb() { return m_analog_cb[1].bind(); }
 	auto an2_cb() { return m_analog_cb[2].bind(); }
@@ -188,11 +193,14 @@ protected:
 	void waveform_mode_w(uint8_t data);
 	uint8_t rto_control_r();
 	void rto_control_w(uint8_t data);
+	void rto_data_w(offs_t offset, uint8_t data);
 	uint8_t dram_control_r();
 	void dram_control_w(uint8_t data);
 	void refresh_timer_w(uint8_t data);
 	uint16_t dmac_control_r(offs_t offset, uint16_t mem_mask);
 	void dmac_control_w(offs_t offset, uint16_t data, uint16_t mem_mask);
+	uint8_t dma_reg_r(offs_t offset);
+	void dma_reg_w(offs_t offset, uint8_t data);
 	template <int Level> uint8_t int_control_r();
 	template <int Level> void int_control_w(uint8_t data);
 	uint8_t get_int_control(int level);
@@ -233,6 +241,9 @@ private:
 	// I/O port callbacks
 	devcb_read8::array<11> m_port_in_cb;
 	devcb_write8::array<11> m_port_out_cb;
+
+	// timer A pulse output callbacks
+	devcb_write_line::array<5> m_ta_out_cb;
 
 	// A-D callbacks
 	devcb_read16::array<8> m_analog_cb;
@@ -300,6 +311,9 @@ private:
 	attotime m_reload[8];
 	emu_timer *m_timers[8];
 	int m_timer_out[8];
+	uint8_t m_ta_out;
+	uint8_t m_rto_data[2];
+	uint8_t m_rto_pins;
 
 	// misc. internal registers
 	uint8_t m_proc_mode;
@@ -309,7 +323,12 @@ private:
 	uint16_t m_dmac_control;
 
 	// DMA
-	uint32_t m_dma_src[4], m_dma_dst[4], m_dma_cnt[4], m_dma_mode[4];
+	uint32_t m_dma_src[4], m_dma_dst[4], m_dma_cnt[4];
+	uint32_t m_dma_src_latch[4], m_dma_dst_latch[4], m_dma_cnt_latch[4];
+	uint16_t m_dma_mode[4];
+	uint8_t m_dma_control[4];
+	uint8_t m_dma_pending;
+	uint8_t m_dma_line;
 
 	// interrupt controller
 	uint8_t m_int_control[M37710_MASKABLE_INTERRUPTS];
@@ -362,6 +381,15 @@ private:
 	TIMER_CALLBACK_MEMBER( m37710_timer_cb );
 	void m37710_external_tick(int timer, int state);
 	void m37710_recalc_timer(int timer);
+	attotime timer_period(int timer) const;
+	void rto_update(int which);
+	uint8_t rto_mask() const;
+	void dma_trigger(int source);
+	void set_dmareq(int ch, int state);
+	void dma_request(int ch);
+	bool dma_level_request(int ch) const;
+	void dma_update();
+	void dma_transfer(int ch);
 	uint32_t m37710i_get_reg_M0X0(int regnum);
 	uint32_t m37710i_get_reg_M0X1(int regnum);
 	uint32_t m37710i_get_reg_M1X0(int regnum);
@@ -403,6 +431,7 @@ private:
 	uint32_t m37710i_pull_24();
 	void m37710i_jump_16(uint32_t address);
 	void m37710i_jump_24(uint32_t address);
+	void m37710i_add_pc(int32_t offset);
 	void m37710i_branch_8(uint32_t offset);
 	void m37710i_branch_16(uint32_t offset);
 	uint32_t m37710i_get_reg_ps();

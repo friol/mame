@@ -72,7 +72,8 @@
 #define LOG_UART  (1U << 3)
 #define LOG_TIMER (1U << 4)
 #define LOG_INT   (1U << 5)
-//#define VERBOSE (LOG_GENERAL | LOG_PORTS | LOG_AD | LOG_UART | LOG_TIMER | LOG_INT)
+#define LOG_DMA   (1U << 6)
+//#define VERBOSE (LOG_GENERAL | LOG_PORTS | LOG_AD | LOG_UART | LOG_TIMER | LOG_INT | LOG_DMA)
 #include "logmacro.h"
 
 
@@ -272,7 +273,7 @@ void m37720s1_device::map(address_map &map)
 	map(0x00000a, 0x00007f).noprw();
 	map(0x00000a, 0x000019).rw(FUNC(m37720s1_device::port_r<4>), FUNC(m37720s1_device::port_w<4>)).umask16(0x00ff);
 	map(0x00000a, 0x000015).rw(FUNC(m37720s1_device::port_r<5>), FUNC(m37720s1_device::port_w<5>)).umask16(0xff00);
-	map(0x00001a, 0x00001d).w(FUNC(m37720s1_device::pulse_output_w)).umask16(0x00ff);
+	map(0x00001a, 0x00001d).w(FUNC(m37720s1_device::rto_data_w)).umask16(0x00ff);
 	map(0x00005e, 0x00005e).rw(FUNC(m37720s1_device::proc_mode_r), FUNC(m37720s1_device::proc_mode_w));
 	map(0x000060, 0x000060).w(FUNC(m37720s1_device::watchdog_timer_w));
 	map(0x000061, 0x000061).rw(FUNC(m37720s1_device::watchdog_freq_r), FUNC(m37720s1_device::watchdog_freq_w));
@@ -290,6 +291,7 @@ void m37720s1_device::map(address_map &map)
 	timer_register_map(map);
 	irq_register_map(map);
 	map(0x000080, 0x00027f).ram();
+	map(0x001fc0, 0x001fff).rw(FUNC(m37720s1_device::dma_reg_r), FUNC(m37720s1_device::dma_reg_w));
 }
 
 // M37730S2: 1024 bytes internal RAM, no internal ROM
@@ -338,6 +340,7 @@ m37710_cpu_device::m37710_cpu_device(const machine_config &mconfig, device_type 
 	, m_program_config("program", ENDIANNESS_LITTLE, 16, 24, 0, map_delegate)
 	, m_port_in_cb(*this, 0xff)
 	, m_port_out_cb(*this)
+	, m_ta_out_cb(*this)
 	, m_analog_cb(*this, 0)
 {
 }
@@ -450,8 +453,20 @@ TIMER_CALLBACK_MEMBER( m37710_cpu_device::m37710_timer_cb )
 
 	m_timers[which]->adjust(m_reload[which], param);
 
+	// pulse output function: the TAiOUT pin toggles on every underflow
+	if (which < 5 && (m_timer_mode[which] & 0x07) == 0x04)
+	{
+		m_ta_out ^= 1 << which;
+		m_ta_out_cb[which](BIT(m_ta_out, which));
+	}
+
 	m37710_set_irq_line(curirq, ASSERT_LINE);
 	signal_interrupt_trigger();
+
+	if (which < 2)
+		rto_update(which);
+
+	dma_trigger(3 + which);
 }
 
 void m37710_cpu_device::m37710_external_tick(int timer, int state)
@@ -493,11 +508,17 @@ void m37710_cpu_device::m37710_external_tick(int timer, int state)
 	}
 }
 
+attotime m37710_cpu_device::timer_period(int timer) const
+{
+	static const int tscales[4] = { 2, 16, 64, 512 };
+
+	return clocks_to_attotime(tscales[m_timer_mode[timer] >> 6]) * (m_timer_reg[timer] + 1);
+}
+
 void m37710_cpu_device::m37710_recalc_timer(int timer)
 {
 	int tval;
 	attotime time;
-	static const int tscales[4] = { 2, 16, 64, 512 };
 
 	// check if enabled
 	if (BIT(m_count_start, timer))
@@ -517,8 +538,7 @@ void m37710_cpu_device::m37710_recalc_timer(int timer)
 			switch (m_timer_mode[timer] & 0x3)
 			{
 				case 0:         // timer mode
-					time = clocks_to_attotime(tscales[m_timer_mode[timer]>>6]);
-					time *= (tval + 1);
+					time = timer_period(timer);
 
 					LOGMASKED(LOG_TIMER, "Timer %d in timer mode, %f Hz\n", timer, 1.0 / time.as_double());
 
@@ -544,8 +564,7 @@ void m37710_cpu_device::m37710_recalc_timer(int timer)
 			switch (m_timer_mode[timer] & 0x3)
 			{
 				case 0:         // timer mode
-					time = clocks_to_attotime(tscales[m_timer_mode[timer]>>6]);
-					time *= (tval + 1);
+					time = timer_period(timer);
 
 					LOGMASKED(LOG_TIMER, "Timer %d in timer mode, %f Hz\n", timer, 1.0 / time.as_double());
 
@@ -574,10 +593,19 @@ uint8_t m37710_cpu_device::get_port_reg(int p)
 	assert(p >= 0 && p < 11);
 
 	uint8_t d = m_port_dir[p];
+	uint8_t data = m_port_regs[p];
+
+	if (p == 6)
+	{
+		// real-time output pins read back the level being output
+		const uint8_t rto = rto_mask();
+		data = (data & ~rto) | (m_rto_pins & rto);
+	}
+
 	if (d != 0xff)
-		return (m_port_in_cb[p](0, ~d) & ~d) | (m_port_regs[p] & d);
+		return (m_port_in_cb[p](0, ~d) & ~d) | (data & d);
 	else
-		return m_port_regs[p];
+		return data;
 }
 
 uint8_t m37710_cpu_device::get_port_dir(int p)
@@ -591,10 +619,11 @@ void m37710_cpu_device::set_port_reg(int p, uint8_t data)
 {
 	assert(p >= 0 && p < 11);
 
+	m_port_regs[p] = data;
+
 	uint8_t d = m_port_dir[p];
 	if (d != 0)
-		m_port_out_cb[p](0, data & d, d);
-	m_port_regs[p] = data;
+		m_port_out_cb[p](0, ((p == 6) ? get_port_reg(p) : data) & d, d);
 }
 
 void m37710_cpu_device::set_port_dir(int p, uint8_t data)
@@ -657,6 +686,7 @@ TIMER_CALLBACK_MEMBER(m37710_cpu_device::ad_timer_cb)
 		LOGMASKED(LOG_AD, "AN%d input converted = %x (finished)\n", line, m_ad_result[line]);
 		m37710_set_irq_line(M37710_LINE_ADC, ASSERT_LINE);
 		m_ad_control &= 0xbf;
+		dma_trigger(15);
 	}
 }
 
@@ -820,8 +850,12 @@ void m37710_cpu_device::count_start_w(uint8_t data)
 	LOGMASKED(LOG_TIMER, "count_start_w %x: Count start = %x\n", data, prevdata);
 
 	for (int i = 0; i < 8; i++)
+	{
 		if (BIT(data, i) && !BIT(prevdata, i))
 			m37710_recalc_timer(i);
+		else if (!BIT(data, i) && BIT(prevdata, i))
+			m_timers[i]->adjust(attotime::never);
+	}
 }
 
 void m37710_cpu_device::one_shot_start_w(uint8_t data)
@@ -856,6 +890,10 @@ void m37710_cpu_device::timer_reg_w(offs_t offset, uint16_t data, uint16_t mem_m
 	LOGMASKED(LOG_TIMER, "timer_reg_w %04x & %04x to %02x: Timer %s = %04x\n", data, mem_mask, (int)(offset * 2) + 0x46, m37710_tnames[offset], m_timer_reg[offset]);
 
 	m_timer_reg[offset] = (data & mem_mask) | (m_timer_reg[offset] & ~mem_mask);
+
+	// while counting, only the reload register is updated: the new value is used from the next underflow
+	if (BIT(m_count_start, offset) && (m_timer_mode[offset] & 0x03) == 0 && !m_timers[offset]->expire().is_never())
+		m_reload[offset] = timer_period(offset);
 }
 
 uint8_t m37710_cpu_device::timer_mode_r(offs_t offset)
@@ -929,6 +967,32 @@ void m37710_cpu_device::rto_control_w(uint8_t data)
 	m_rto_control = data;
 }
 
+void m37710_cpu_device::rto_data_w(offs_t offset, uint8_t data)
+{
+	// transferred to the pins by the next underflow of timer A0 (register 0) or A1 (register 1)
+	m_rto_data[offset] = data;
+}
+
+// port P6 pins used as real-time outputs
+uint8_t m37710_cpu_device::rto_mask() const
+{
+	const bool mode1 = BIT(m_rto_control, 2);
+	return (BIT(m_rto_control, 0) ? (mode1 ? 0x03 : 0x0f) : 0x00) | (BIT(m_rto_control, 1) ? (mode1 ? 0xfc : 0xf0) : 0x00);
+}
+
+void m37710_cpu_device::rto_update(int which)
+{
+	const bool mode1 = BIT(m_rto_control, 2);
+	const uint8_t group = which ? (mode1 ? 0xfc : 0xf0) : (mode1 ? 0x03 : 0x0f);
+
+	const uint8_t old = m_rto_pins;
+	m_rto_pins = (m_rto_pins & ~group) | (m_rto_data[which] & group);
+
+	const uint8_t mask = rto_mask() & m_port_dir[6];
+	if ((old ^ m_rto_pins) & mask)
+		m_port_out_cb[6](0, get_port_reg(6) & m_port_dir[6], m_port_dir[6]);
+}
+
 uint8_t m37710_cpu_device::dram_control_r()
 {
 	LOG("dram_control_r: DRAM control = %x (PC=%x)\n", m_dram_control, REG_PG | REG_PC);
@@ -950,14 +1014,188 @@ void m37710_cpu_device::refresh_timer_w(uint8_t data)
 
 uint16_t m37710_cpu_device::dmac_control_r(offs_t offset, uint16_t mem_mask)
 {
-	return m_dmac_control & mem_mask;
+	return m_dmac_control;
 }
 
 void m37710_cpu_device::dmac_control_w(offs_t offset, uint16_t data, uint16_t mem_mask)
 {
-	LOG("dmac_control_w %04x & %04x: DMAC control = %04x\n", data, mem_mask, m_dmac_control);
+	LOGMASKED(LOG_DMA, "dmac_control_w %04x & %04x: DMAC control = %04x\n", data, mem_mask, m_dmac_control);
 
-	m_dmac_control = (data & mem_mask) | (m_timer_reg[offset] & ~mem_mask);
+	if (ACCESSING_BITS_0_7)
+	{
+		// request bits can only be cleared by software
+		m_dma_pending &= BIT(data, 4, 4);
+		m_dmac_control = (m_dmac_control & 0xff00) | (data & 0x0003) | (m_dma_pending << 4);
+	}
+
+	if (ACCESSING_BITS_8_15)
+	{
+		// software request bits always read back as 0
+		m_dmac_control = (m_dmac_control & 0x00ff) | (data & 0xf000);
+		for (int ch = 0; ch < 4; ch++)
+			if (BIT(data, 8 + ch) && (m_dma_control[ch] & 0x0f) == 0x02)
+				m_dma_pending |= 1 << ch;
+	}
+
+	dma_update();
+}
+
+uint8_t m37710_cpu_device::dma_reg_r(offs_t offset)
+{
+	const int ch = offset >> 4;
+
+	switch (offset & 0x0f)
+	{
+	case 0x0: case 0x1: case 0x2:
+		return m_dma_src[ch] >> (8 * (offset & 3));
+	case 0x4: case 0x5: case 0x6:
+		return m_dma_dst[ch] >> (8 * (offset & 3));
+	case 0x8: case 0x9: case 0xa:
+		return m_dma_cnt[ch] >> (8 * (offset & 3));
+	case 0xc: case 0xd:
+		return m_dma_mode[ch] >> (8 * (offset & 1));
+	case 0xe:
+		return m_dma_control[ch];
+	default:
+		return 0;
+	}
+}
+
+void m37710_cpu_device::dma_reg_w(offs_t offset, uint8_t data)
+{
+	const int ch = offset >> 4;
+	const int shift = 8 * (offset & 3);
+
+	// address and counter writes go to both the register and its latch
+	const auto write24 = [shift, data] (uint32_t &reg, uint32_t &latch)
+	{
+		reg = (reg & ~(0xff << shift)) | (data << shift);
+		latch = (latch & ~(0xff << shift)) | (data << shift);
+	};
+
+	switch (offset & 0x0f)
+	{
+	case 0x0: case 0x1: case 0x2:
+		write24(m_dma_src[ch], m_dma_src_latch[ch]);
+		break;
+	case 0x4: case 0x5: case 0x6:
+		write24(m_dma_dst[ch], m_dma_dst_latch[ch]);
+		break;
+	case 0x8: case 0x9: case 0xa:
+		write24(m_dma_cnt[ch], m_dma_cnt_latch[ch]);
+		break;
+	case 0xc:
+		m_dma_mode[ch] = (m_dma_mode[ch] & 0xff00) | data;
+		break;
+	case 0xd:
+		m_dma_mode[ch] = (m_dma_mode[ch] & 0x00ff) | (data << 8);
+		break;
+	case 0xe:
+		m_dma_control[ch] = data & 0x3f;
+		break;
+	}
+}
+
+// an internal peripheral or pin selected as DMA request source became active
+void m37710_cpu_device::dma_trigger(int source)
+{
+	for (int ch = 0; ch < 4; ch++)
+		if ((m_dma_control[ch] & 0x0f) == source)
+			dma_request(ch);
+}
+
+void m37710_cpu_device::dma_request(int ch)
+{
+	m_dma_pending |= 1 << ch;
+	dma_update();
+}
+
+void m37710_cpu_device::set_dmareq(int ch, int state)
+{
+	const bool edge = state && !BIT(m_dma_line, ch);
+	m_dma_line = (m_dma_line & ~(1 << ch)) | ((state ? 1 : 0) << ch);
+
+	if (edge && (m_dma_control[ch] & 0x1f) == 0x01)
+		dma_request(ch);
+	else if (state)
+		dma_update();
+}
+
+// external request with level sense: active for as long as the DMAREQ pin is asserted
+bool m37710_cpu_device::dma_level_request(int ch) const
+{
+	return (m_dma_control[ch] & 0x1f) == 0x11 && BIT(m_dma_line, ch);
+}
+
+void m37710_cpu_device::dma_update()
+{
+	// TODO: rotating priority
+	for (int ch = 0; ch < 4; ch++)
+		while (BIT(m_dmac_control, 12 + ch) && (BIT(m_dma_pending, ch) || dma_level_request(ch)))
+			dma_transfer(ch);
+
+	m_dmac_control = (m_dmac_control & 0xff0f) | ((m_dma_pending & (m_dmac_control >> 12)) << 4);
+}
+
+void m37710_cpu_device::dma_transfer(int ch)
+{
+	static const int directions[4] = { 0, 1, -1, 0 };
+
+	const uint16_t mode = m_dma_mode[ch];
+	const int unit = BIT(mode, 0) ? 1 : 2;
+	const int src_step = directions[BIT(mode, 4, 2)] * unit;
+	const int dst_step = directions[BIT(mode, 6, 2)] * unit;
+	const bool burst = !BIT(mode, 2);
+
+	m_dma_pending &= ~(1 << ch);
+
+	// TODO: 1-bus cycle transfers, chained transfers
+	if (BIT(mode, 1) || BIT(mode, 15))
+	{
+		logerror("DMA%d: unemulated transfer mode %04x\n", ch, mode);
+		m_dmac_control &= ~(0x1000 << ch);
+		return;
+	}
+
+	LOGMASKED(LOG_DMA, "DMA%d: %06x -> %06x, %06x bytes left, mode %04x\n", ch, m_dma_src[ch], m_dma_dst[ch], m_dma_cnt[ch], mode);
+
+	int units = 0;
+	bool done;
+	do
+	{
+		if (unit == 1)
+			m_program.write_byte(m_dma_dst[ch], m_program.read_byte(m_dma_src[ch]));
+		else
+			m_program.write_word_unaligned(m_dma_dst[ch], m_program.read_word_unaligned(m_dma_src[ch]));
+
+		m_dma_src[ch] = (m_dma_src[ch] + src_step) & 0xffffff;
+		m_dma_dst[ch] = (m_dma_dst[ch] + dst_step) & 0xffffff;
+		done = m_dma_cnt[ch] == unit || m_dma_cnt[ch] == 1;
+		m_dma_cnt[ch] = done ? 0 : ((m_dma_cnt[ch] - unit) & 0xffffff);
+		units++;
+	}
+	while (burst && !done);
+
+	// the CPU is off the bus during the transfer
+	if (machine().scheduler().currently_executing() == static_cast<device_execute_interface *>(this))
+		m_ICount -= units * ((BIT(mode, 12) ? 2 : 3) + (BIT(mode, 13) ? 2 : 3));
+
+	if (done)
+	{
+		if (BIT(mode, 14))
+		{
+			// repeat transfer
+			m_dma_src[ch] = m_dma_src_latch[ch];
+			m_dma_dst[ch] = m_dma_dst_latch[ch];
+			m_dma_cnt[ch] = m_dma_cnt_latch[ch];
+		}
+		else
+		{
+			m_dmac_control &= ~(0x1000 << ch);
+			m37710_set_irq_line(M37710_LINE_DMA0 - ch, ASSERT_LINE);
+			signal_interrupt_trigger();
+		}
+	}
 }
 
 uint8_t m37710_cpu_device::get_int_control(int level)
@@ -1144,6 +1382,14 @@ void m37710_cpu_device::device_reset()
 	m_watchdog_freq &= ~1; // watchdog timer frequency
 	m_rto_control &= ~3;
 	m_dram_control &= ~0x8f;
+
+	m_rto_control = 0;
+
+	// DMA controller
+	m_dmac_control = 0;
+	m_dma_pending = 0;
+	std::fill(std::begin(m_dma_mode), std::end(m_dma_mode), 0);
+	std::fill(std::begin(m_dma_control), std::end(m_dma_control), 0);
 
 	// interrupt control
 	for (i = 0; i <= M37710_LINE_TIMERA0; i++)
@@ -1337,6 +1583,22 @@ void m37710_cpu_device::device_start()
 	std::fill(std::begin(m_timer_mode), std::end(m_timer_mode), 0);
 	m_proc_mode = 0;
 	m_watchdog_freq = 0;
+	m_rto_control = 0;
+	m_dram_control = 0;
+	m_dmac_control = 0;
+	m_ta_out = 0;
+	m_rto_data[0] = m_rto_data[1] = 0;
+	m_rto_pins = 0;
+	m_dma_pending = 0;
+	m_dma_line = 0;
+	for (int i = 0; i < 4; i++)
+	{
+		m_dma_src[i] = m_dma_src_latch[i] = 0;
+		m_dma_dst[i] = m_dma_dst_latch[i] = 0;
+		m_dma_cnt[i] = m_dma_cnt_latch[i] = 0;
+		m_dma_mode[i] = 0;
+		m_dma_control[i] = 0;
+	}
 	std::fill(std::begin(m_int_control), std::end(m_int_control), 0);
 
 	space(AS_PROGRAM).cache(m_cache);
@@ -1414,6 +1676,22 @@ void m37710_cpu_device::device_start()
 	save_item(NAME(m_proc_mode));
 	save_item(NAME(m_watchdog_freq));
 	save_item(NAME(m_int_control));
+	save_item(NAME(m_ta_out));
+	save_item(NAME(m_rto_data));
+	save_item(NAME(m_rto_pins));
+	save_item(NAME(m_rto_control));
+	save_item(NAME(m_dram_control));
+	save_item(NAME(m_dmac_control));
+	save_item(NAME(m_dma_src));
+	save_item(NAME(m_dma_dst));
+	save_item(NAME(m_dma_cnt));
+	save_item(NAME(m_dma_src_latch));
+	save_item(NAME(m_dma_dst_latch));
+	save_item(NAME(m_dma_cnt_latch));
+	save_item(NAME(m_dma_mode));
+	save_item(NAME(m_dma_control));
+	save_item(NAME(m_dma_pending));
+	save_item(NAME(m_dma_line));
 
 	machine().save().register_postload(save_prepost_delegate(save_prepost_delegate(FUNC(m37710_cpu_device::m37710_restore_state), this)));
 

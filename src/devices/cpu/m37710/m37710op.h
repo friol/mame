@@ -461,7 +461,7 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 /* M37710   Cause a Break interrupt */
 #undef OP_BRK
 #define OP_BRK()                                                            \
-			REG_PC++; CLK(CLK_OP + CLK_R8 + CLK_IMM);                       \
+			m37710i_add_pc(1); CLK(CLK_OP + CLK_R8 + CLK_IMM);                       \
 			logerror("error M37710: BRK at PC=%06x\n", REG_PG|REG_PC);      \
 			m37710i_interrupt_software(0xfffa)
 
@@ -770,14 +770,14 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 			CLK(CLK_OP + CLK_R8 + CLK_##MODE);  \
 			REG_IM2 = EA_##MODE();      \
 			REG_IM = read_8_IMM(REG_PG | REG_PC);        \
-			REG_PC++;               \
+			m37710i_add_pc(1);               \
 			write_8_##MODE(REG_IM2, REG_IM)
 #else
 #define OP_LDM(MODE)                                                        \
 			CLK(CLK_OP + CLK_R16 + CLK_##MODE); \
 			REG_IM2 = EA_##MODE();      \
 			REG_IM = read_16_IMM(REG_PG | REG_PC);       \
-			REG_PC+=2;              \
+			m37710i_add_pc(2);              \
 			write_16_##MODE(REG_IM2, REG_IM)
 #endif
 
@@ -788,7 +788,7 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 			CLK(CLK_OP + CLK_R8 + CLK_##MODE);  \
 			REG_IM2 = read_8_NORM(EA_##MODE());     \
 			REG_IM = read_8_IMM(REG_PG | REG_PC);      \
-			REG_PC++;               \
+			m37710i_add_pc(1);               \
 			DST = OPER_8_IMM();         \
 			if ((REG_IM2 & REG_IM) == REG_IM)   \
 			{                   \
@@ -801,8 +801,8 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 			CLK(CLK_OP + CLK_R16 + CLK_##MODE); \
 			REG_IM2 = read_16_NORM(EA_##MODE());    \
 			REG_IM = read_16_IMM(REG_PG | REG_PC);     \
-			REG_PC++;               \
-			REG_PC++;               \
+			m37710i_add_pc(1);               \
+			m37710i_add_pc(1);               \
 			DST = OPER_8_IMM();         \
 			if ((REG_IM2 & REG_IM) == REG_IM)   \
 			{                   \
@@ -819,7 +819,7 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 			CLK(CLK_OP + CLK_R8 + CLK_##MODE);  \
 			REG_IM2 = read_8_NORM(EA_##MODE());     \
 			REG_IM = read_8_IMM(REG_PG | REG_PC);      \
-			REG_PC++;               \
+			m37710i_add_pc(1);               \
 			DST = OPER_8_IMM();         \
 			if ((REG_IM2 & REG_IM) == 0)        \
 			{                   \
@@ -832,8 +832,8 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 			CLK(CLK_OP + CLK_R16 + CLK_##MODE); \
 			REG_IM2 = read_16_NORM(EA_##MODE());    \
 			REG_IM = read_16_IMM(REG_PG | REG_PC);     \
-			REG_PC++;               \
-			REG_PC++;               \
+			m37710i_add_pc(1);               \
+			m37710i_add_pc(1);               \
 			DST = OPER_8_IMM();         \
 			if ((REG_IM2 & REG_IM) == 0)        \
 			{                   \
@@ -1822,7 +1822,7 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 			DST    = EA_##MODE();                                           \
 			REG_IM = read_8_##MODE(DST);                                    \
 			REG_IM2 = read_8_IMM(REG_PG | REG_PC); \
-			REG_PC++;           \
+			m37710i_add_pc(1);           \
 			write_8_##MODE(DST, REG_IM & ~REG_IM2);
 #else
 #define OP_CLB(MODE)                                                        \
@@ -1830,7 +1830,7 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 			DST    = EA_##MODE();                                           \
 			REG_IM = read_16_##MODE(DST);                                   \
 			REG_IM2 = read_16_IMM(REG_PG | REG_PC);    \
-			REG_PC+=2;          \
+			m37710i_add_pc(2);          \
 			write_16_##MODE(DST, REG_IM & ~REG_IM2);
 #endif
 
@@ -1842,7 +1842,7 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 			DST    = EA_##MODE();                                           \
 			REG_IM = read_8_##MODE(DST);                                    \
 			REG_IM2 = read_8_IMM(REG_PG | REG_PC); \
-			REG_PC++;           \
+			m37710i_add_pc(1);           \
 			write_8_##MODE(DST, REG_IM | REG_IM2);
 #else
 #define OP_SEB(MODE)                                                        \
@@ -1850,7 +1850,7 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 			DST    = EA_##MODE();                                           \
 			REG_IM = read_16_##MODE(DST);                                   \
 			REG_IM2 = read_16_IMM(REG_PG | REG_PC);    \
-			REG_PC+=2;          \
+			m37710i_add_pc(2);          \
 			write_16_##MODE(DST, REG_IM | REG_IM2);
 #endif
 
@@ -1873,7 +1873,7 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 #define OP_PFB()                                                            \
 			CLK(2);     \
 			REG_IR = read_8_IMM(REG_PG | REG_PC);   \
-			REG_PC++;   \
+			m37710i_add_pc(1);   \
 			(this->*m_opcodes42[REG_IR])();
 
 
@@ -1881,7 +1881,7 @@ void m37710_cpu_device::m37710i_set_reg_ps(uint32_t value)
 #undef OP_PFXM
 #define OP_PFXM()                                                           \
 			REG_IR = read_8_IMM(REG_PG | REG_PC);   \
-			REG_PC++;   \
+			m37710i_add_pc(1);   \
 			(this->*m_opcodes89[REG_IR])();
 
 
@@ -2543,8 +2543,8 @@ TABLE_FUNCTION(int, execute, (int clocks))
 		{
 			REG_PPC = REG_PC;
 			M37710_CALL_DEBUGGER(REG_PG | REG_PC);
-			REG_PC++;
-			REG_IR = read_8_IMM(REG_PG | REG_PPC);
+			REG_IR = read_8_IMM(REG_PG | REG_PC);
+			m37710i_add_pc(1);
 			(this->*m_opcodes[REG_IR])();
 		} while(CLOCKS > 0);
 		return clocks - CLOCKS;

@@ -145,14 +145,22 @@ inline void m37710_cpu_device::m37710i_jump_24(uint32_t address)
 	REG_PC = MAKE_UINT_16(address);
 }
 
+// advancing or branching past the end (or start) of a bank carries into (or borrows from) PG
+inline void m37710_cpu_device::m37710i_add_pc(int32_t offset)
+{
+	const uint32_t address = REG_PG + REG_PC + offset;
+	REG_PG = address & 0xff0000;
+	REG_PC = MAKE_UINT_16(address);
+}
+
 inline void m37710_cpu_device::m37710i_branch_8(uint32_t offset)
 {
-	REG_PC = MAKE_UINT_16(REG_PC + MAKE_INT_8(offset));
+	m37710i_add_pc(MAKE_INT_8(offset));
 }
 
 inline void m37710_cpu_device::m37710i_branch_16(uint32_t offset)
 {
-	REG_PC = MAKE_UINT_16(REG_PC + offset);
+	m37710i_add_pc(int16_t(MAKE_UINT_16(offset)));
 }
 
 
@@ -182,9 +190,9 @@ inline void m37710_cpu_device::m37710i_set_reg_ipl(uint32_t value)
 /* ============================= ADDRESS MODES ============================ */
 /* ======================================================================== */
 
-inline uint32_t m37710_cpu_device::EA_IMM8()  {REG_PC += 1; return REG_PG | MAKE_UINT_16(REG_PC-1);}
-inline uint32_t m37710_cpu_device::EA_IMM16() {REG_PC += 2; return REG_PG | MAKE_UINT_16(REG_PC-2);}
-inline uint32_t m37710_cpu_device::EA_IMM24() {REG_PC += 3; return REG_PG | MAKE_UINT_16(REG_PC-3);}
+inline uint32_t m37710_cpu_device::EA_IMM8()  {const uint32_t address = REG_PG | REG_PC; m37710i_add_pc(1); return address;}
+inline uint32_t m37710_cpu_device::EA_IMM16() {const uint32_t address = REG_PG | REG_PC; m37710i_add_pc(2); return address;}
+inline uint32_t m37710_cpu_device::EA_IMM24() {const uint32_t address = REG_PG | REG_PC; m37710i_add_pc(3); return address;}
 inline uint32_t m37710_cpu_device::EA_D()     {if(MAKE_UINT_8(REG_DPR)) CLK(1); return MAKE_UINT_16(REG_DPR + OPER_8_IMM());}
 inline uint32_t m37710_cpu_device::EA_A()     {return REG_DT | OPER_16_IMM();}
 inline uint32_t m37710_cpu_device::EA_AL()    {return OPER_24_IMM();}
