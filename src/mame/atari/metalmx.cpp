@@ -246,13 +246,13 @@ Logic:
     Two cabinets can be linked together to support 4 players.
 
     Interrupts:
-    IRQ2 = ?
-    IRQ3 = ?
+    IRQ3 = Mathbox CPUs and CAGE
     IRQ4 = TMS34020
     IRQ5 = Network
     IRQ6 = Timer
 
-   2/3 are either CAGE or the Mathbox CPUs
+   The code also supports a board revision (selected by bit 27 of f03000) with
+   IRQ2 = Mathbox, IRQ3 = TMS34020, IRQ4 = CAGE
 
 ***************************************************************************/
 
@@ -264,6 +264,10 @@ Logic:
 #include "cpu/m68000/m68020.h"
 #include "cpu/tms34010/tms34010.h"
 #include "cpu/dsp32/dsp32.h"
+#include "machine/input_merger.h"
+#include "machine/nvram.h"
+#include "machine/timekpr.h"
+#include "machine/timer.h"
 
 #include "emupal.h"
 #include "screen.h"
@@ -282,15 +286,23 @@ public:
 		m_adsp(*this, "adsp"),
 		m_dsp32c(*this, "dsp32c_%u", 1U),
 		m_cage(*this, "cage"),
+		m_irq3(*this, "irq3"),
+		m_timekeeper(*this, "timekeeper"),
+		m_irq_timer(*this, "irq_timer"),
+		m_zram(*this, "zram", 0x800, ENDIANNESS_BIG),
+		m_adsp_boot(*this, "adspboot"),
 		m_adsp_internal_program_ram(*this, "adsp_intprog"),
 		m_gsp_dram(*this, "gsp_dram"),
-		m_gsp_vram(*this, "gsp_vram")
+		m_gsp_vram(*this, "gsp_vram"),
+		m_side(*this, "SIDE"),
+		m_adc8(*this, "ADC8.%u", 0U),
+		m_adc12(*this, "ADC12.%u", 0U)
 	{ }
 
-	void init_metalmx();
 	void metalmx(machine_config &config);
 
 protected:
+	virtual void machine_start() override ATTR_COLD;
 	virtual void machine_reset() override ATTR_COLD;
 	virtual void video_start() override ATTR_COLD;
 
@@ -300,10 +312,30 @@ private:
 	required_device<adsp2105_device> m_adsp;
 	required_device_array<dsp32c_device, 2> m_dsp32c;
 	required_device<atari_cage_device> m_cage;
+	required_device<input_merger_device> m_irq3;
+	required_device<timekeeper_device> m_timekeeper;
+	required_device<timer_device> m_irq_timer;
+	memory_share_creator<uint8_t> m_zram;
+	required_region_ptr<uint8_t> m_adsp_boot;
 
 	required_shared_ptr<uint32_t> m_adsp_internal_program_ram;
 	required_shared_ptr<uint32_t> m_gsp_dram;
 	required_shared_ptr<uint32_t> m_gsp_vram;
+	required_ioport m_side;
+	required_ioport_array<8> m_adc8;
+	required_ioport_array<4> m_adc12;
+
+	// 68EC020 <-> ADSP-2105 mailbox
+	uint16_t m_net_command = 0;
+	uint16_t m_net_reply = 0;
+	bool m_net_command_full = false;
+	bool m_net_reply_full = false;
+	bool m_net_irq = false;
+	bool m_net_read_irq = false;
+
+	uint8_t m_adc_latch = 0;
+	uint16_t m_adc12_data = 0;
+	uint8_t m_timer_latch = 0;
 
 	uint32_t unk_r();
 	uint32_t watchdog_r();
@@ -321,6 +353,29 @@ private:
 	uint32_t host_vram_r(offs_t offset);
 	void host_vram_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
 	void timer_w(offs_t offset, uint32_t data);
+	void timer_ack_w(uint32_t data);
+	TIMER_DEVICE_CALLBACK_MEMBER(irq_timer);
+	void adc_latch_w(offs_t offset, uint32_t data);
+	uint32_t adc8_r();
+	uint32_t adc12_r();
+	void adc12_start_w(uint32_t data);
+	uint8_t zram_r(offs_t offset);
+	void zram_w(offs_t offset, uint8_t data);
+
+	void adsp_boot(int page);
+	void net_reset_w(uint32_t data);
+	uint32_t net_status_r();
+	void net_irq_ack_w(uint32_t data);
+	uint32_t net_data_r();
+	void net_data_w(offs_t offset, uint32_t data, uint32_t mem_mask = ~0);
+	TIMER_CALLBACK_MEMBER(net_command_sync);
+	TIMER_CALLBACK_MEMBER(net_irq2_sync);
+	uint16_t adsp_command_r();
+	void adsp_reply_w(uint16_t data);
+	uint16_t adsp_status_r();
+	void adsp_control_w(offs_t offset, uint16_t data);
+	void adsp_sysctrl_w(uint16_t data);
+
 	void cage_irq_callback(uint8_t data);
 	uint32_t screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
 	void adsp_data_map(address_map &map) ATTR_COLD;
@@ -401,8 +456,16 @@ void metalmx_state::reset_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 	if (ACCESSING_BITS_16_31)
 	{
 		data >>= 16;
-		m_dsp32c[0]->set_input_line(INPUT_LINE_RESET, data & 2 ? CLEAR_LINE : ASSERT_LINE);
-		m_dsp32c[1]->set_input_line(INPUT_LINE_RESET, data & 1 ? CLEAR_LINE : ASSERT_LINE);
+
+		// the reset lines of the two DSPs are swapped between the sides of the cabinet
+		int const swap = m_side->read() ? 0 : 1;
+		m_dsp32c[0]->set_input_line(INPUT_LINE_RESET, BIT(data, 0 ^ swap) ? CLEAR_LINE : ASSERT_LINE);
+		m_dsp32c[1]->set_input_line(INPUT_LINE_RESET, BIT(data, 1 ^ swap) ? CLEAR_LINE : ASSERT_LINE);
+		m_gsp->set_input_line(INPUT_LINE_RESET, data & 4 ? CLEAR_LINE : ASSERT_LINE);
+
+		// The external interrupt 1 input is strapped to identify the side of the cabinet.
+		// The host reads it from INTPEND, which the GSP core clears on reset.
+		m_gsp->set_input_line(0, m_side->read() ? ASSERT_LINE : CLEAR_LINE);
 	}
 }
 
@@ -434,7 +497,7 @@ void metalmx_state::sound_data_w(offs_t offset, uint32_t data, uint32_t mem_mask
 
 void metalmx_state::cage_irq_callback(uint8_t data)
 {
-	/* TODO */
+	m_irq3->in_w<2>(data ? 1 : 0);
 }
 
 /*************************************
@@ -520,18 +583,213 @@ void metalmx_state::host_vram_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 }
 
 
+/*************************************
+ *
+ *  Timers
+ *
+ *************************************/
+
 void metalmx_state::timer_w(offs_t offset, uint32_t data)
 {
-	// Offsets
-	// 9000 with 1 changes to external clock source
-	// 1000 with 1 changes to link clock
-	// 8000 with 1 changes to 4ms clock rate
-	// 0000 with 1 changes to 1ms clock rate
-	// a000 with 1 changes to 4ms counter rate
-	// 2000 with 1 changes to 1ms counter rate
-	// 3000  ?
-	// b000  ?
-	// f08000 with 1 resets
+	// Addressable latch: A12-A14 select the output, A15 is the value
+	// 0 = clock rate (0 = 1ms, 1 = 4ms)
+	// 1 = clock source (0 = external, 1 = link clock)
+	// 2 = counter rate (0 = 1ms, 1 = 4ms)
+	// 3 = set while the host is sending a packet to the network DSP?
+	// 4, 5 = ?
+	uint8_t const old = m_timer_latch;
+	offset <<= 2;
+	m_timer_latch = (m_timer_latch & ~(1 << BIT(offset, 12, 3))) | (BIT(offset, 15) << BIT(offset, 12, 3));
+
+	if (BIT(old ^ m_timer_latch, 0))
+	{
+		attotime const period = attotime::from_msec(BIT(m_timer_latch, 0) ? 4 : 1);
+		m_irq_timer->adjust(period, 0, period);
+	}
+}
+
+TIMER_DEVICE_CALLBACK_MEMBER(metalmx_state::irq_timer)
+{
+	m_maincpu->set_input_line(M68K_IRQ_6, ASSERT_LINE);
+}
+
+void metalmx_state::timer_ack_w(uint32_t data)
+{
+	m_maincpu->set_input_line(M68K_IRQ_6, CLEAR_LINE);
+}
+
+
+/*************************************
+ *
+ *  Analog inputs
+ *
+ *************************************/
+
+void metalmx_state::adc_latch_w(offs_t offset, uint32_t data)
+{
+	// Addressable latch: A5-A7 select the output, A8 is the value
+	// 0-2 = ADC0809 channel
+	// 3   = ADC0809 start
+	// 4-5 = AD7582 channel
+	// 7   = AD7582 byte select (1 = high)
+	offset <<= 2;
+	m_adc_latch = (m_adc_latch & ~(1 << BIT(offset, 5, 3))) | (BIT(offset, 8) << BIT(offset, 5, 3));
+}
+
+uint32_t metalmx_state::adc8_r()
+{
+	return m_adc8[m_adc_latch & 7]->read() << 24;
+}
+
+void metalmx_state::adc12_start_w(uint32_t data)
+{
+	m_adc12_data = m_adc12[BIT(m_adc_latch, 4, 2)]->read();
+}
+
+uint32_t metalmx_state::adc12_r()
+{
+	return (BIT(m_adc_latch, 7) ? (m_adc12_data >> 8) : (m_adc12_data & 0xff)) << 16;
+}
+
+
+/*************************************
+ *
+ *  Zero power RAM
+ *
+ *************************************/
+
+uint8_t metalmx_state::zram_r(offs_t offset)
+{
+	return m_zram[offset];
+}
+
+void metalmx_state::zram_w(offs_t offset, uint8_t data)
+{
+	m_zram[offset] = data;
+}
+
+
+/*************************************
+ *
+ *  Host/ADSP-2105 network interface
+ *
+ *************************************/
+
+void metalmx_state::adsp_boot(int page)
+{
+	m_adsp->load_boot_data(&m_adsp_boot[page * 0x2000], m_adsp_internal_program_ram);
+}
+
+void metalmx_state::net_reset_w(uint32_t data)
+{
+	m_net_command_full = false;
+	m_net_reply_full = false;
+	m_net_irq = false;
+	m_net_read_irq = false;
+	m_maincpu->set_input_line(M68K_IRQ_5, CLEAR_LINE);
+	m_adsp->set_input_line(ADSP2105_IRQ2, CLEAR_LINE);
+	adsp_boot(0);
+	m_adsp->pulse_input_line(INPUT_LINE_RESET, attotime::zero);
+}
+
+uint32_t metalmx_state::net_status_r()
+{
+	// bit 12 = interrupt from the DSP (active low)
+	// bit 14 = data from the DSP available
+	// bit 15 = data to the DSP not read yet
+	uint32_t const result = (m_net_irq ? 0 : 0x1000) | (m_net_reply_full ? 0x4000 : 0) | (m_net_command_full ? 0x8000 : 0);
+	return result << 16;
+}
+
+void metalmx_state::net_irq_ack_w(uint32_t data)
+{
+	m_net_irq = false;
+	m_maincpu->set_input_line(M68K_IRQ_5, CLEAR_LINE);
+}
+
+uint32_t metalmx_state::net_data_r()
+{
+	if (!machine().side_effects_disabled())
+	{
+		m_net_reply_full = false;
+
+		// lets the DSP send the next word of a longer reply
+		if (m_net_read_irq)
+			machine().scheduler().synchronize(timer_expired_delegate(FUNC(metalmx_state::net_irq2_sync), this));
+	}
+	return m_net_reply << 16;
+}
+
+void metalmx_state::net_data_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	// data goes to f00000 and commands to f00002; both interrupt the DSP
+	if (ACCESSING_BITS_16_31)
+		data >>= 16;
+	m_net_command_full = true;
+	machine().scheduler().synchronize(timer_expired_delegate(FUNC(metalmx_state::net_command_sync), this), data & 0xffff);
+}
+
+TIMER_CALLBACK_MEMBER(metalmx_state::net_command_sync)
+{
+	m_net_command = param;
+	net_irq2_sync(0);
+}
+
+TIMER_CALLBACK_MEMBER(metalmx_state::net_irq2_sync)
+{
+	m_adsp->set_input_line(ADSP2105_IRQ2, CLEAR_LINE);
+	m_adsp->set_input_line(ADSP2105_IRQ2, ASSERT_LINE);
+}
+
+uint16_t metalmx_state::adsp_command_r()
+{
+	if (!machine().side_effects_disabled())
+	{
+		m_net_command_full = false;
+		m_adsp->set_input_line(ADSP2105_IRQ2, CLEAR_LINE);
+	}
+	return m_net_command;
+}
+
+void metalmx_state::adsp_reply_w(uint16_t data)
+{
+	m_net_reply = data;
+	m_net_reply_full = true;
+}
+
+uint16_t metalmx_state::adsp_status_r()
+{
+	return (m_net_command_full ? 0x4000 : 0) | (m_net_reply_full ? 0x8000 : 0);
+}
+
+void metalmx_state::adsp_control_w(offs_t offset, uint16_t data)
+{
+	switch (offset)
+	{
+	case 1: // interrupt the host
+		m_net_irq = true;
+		m_maincpu->set_input_line(M68K_IRQ_5, ASSERT_LINE);
+		break;
+
+	case 3: // enable IRQ2 when the host reads a reply
+		m_net_read_irq = BIT(data, 0);
+		break;
+
+	case 2: // serial port 1 transmit enable (active low)
+	case 4: // serial port 0 transmit enable (active low)
+	default:
+		break;
+	}
+}
+
+void metalmx_state::adsp_sysctrl_w(uint16_t data)
+{
+	// bit 9 forces a boot from the page in bits 6-8
+	if (BIT(data, 9))
+	{
+		m_adsp->pulse_input_line(INPUT_LINE_RESET, attotime::zero);
+		adsp_boot(BIT(data, 6, 3));
+	}
 }
 
 
@@ -553,17 +811,27 @@ void metalmx_state::main_map(address_map &map)
 	map(0x880000, 0x88001f).rw(FUNC(metalmx_state::dsp32c_r<0>), FUNC(metalmx_state::dsp32c_w<0>));
 	map(0x980000, 0x9800ff).w(FUNC(metalmx_state::reset_w));
 	map(0xb40000, 0xb40003).rw(FUNC(metalmx_state::sound_data_r), FUNC(metalmx_state::sound_data_w));
-	map(0xf00000, 0xf00003).ram();         // Network message port
+	map(0xf00000, 0xf00003).rw(FUNC(metalmx_state::net_data_r), FUNC(metalmx_state::net_data_w));
+	map(0xf01000, 0xf011ff).w(FUNC(metalmx_state::adc_latch_w));
 	map(0xf02000, 0xf02003).rw(FUNC(metalmx_state::watchdog_r), FUNC(metalmx_state::shifter_w));
 	map(0xf03000, 0xf03003).portr("P1").w(FUNC(metalmx_state::motor_w));
 	map(0xf04000, 0xf04003).portr("P2");
-	map(0xf05000, 0xf05fff).nopw();    // Lamps // f06000 = ADC  // f01xxx = ADC
-	map(0xf19000, 0xf19003).nopw();    // Network
+	map(0xf04000, 0xf041ff).nopw();    // LEDs
+	map(0xf05000, 0xf05003).r(FUNC(metalmx_state::adc8_r));
+	map(0xf05000, 0xf05fff).nopw();    // Lamps
+	map(0xf06000, 0xf06003).rw(FUNC(metalmx_state::adc12_r), FUNC(metalmx_state::adc12_start_w));
+	map(0xf08000, 0xf0bfff).noprw();   // TODO: free-running counter, written to reset
+	map(0xf15000, 0xf15003).w(FUNC(metalmx_state::timer_ack_w));
+	map(0xf19000, 0xf19003).w(FUNC(metalmx_state::net_reset_w));
 	map(0xf1a000, 0xf1a003).nopw();
 	map(0xf1b000, 0xf1b003).nopw();
-	map(0xf1e000, 0xf1e003).ram();         // Network status flags : 1000 = LIRQ  4000 = SFLAG  8000 = 68FLAG
+	map(0xf1e000, 0xf1e003).rw(FUNC(metalmx_state::net_status_r), FUNC(metalmx_state::net_irq_ack_w));
 	map(0xf20000, 0xf2ffff).w(FUNC(metalmx_state::timer_w));
-	map(0xfc0000, 0xfc1fff).ram();         // Zero power RAM
+	map(0xfc0000, 0xfc0fff).rw(m_timekeeper, FUNC(timekeeper_device::read), FUNC(timekeeper_device::write)).umask32(0xff00ff00);
+	map(0xfc0000, 0xfc0fff).rw(FUNC(metalmx_state::zram_r), FUNC(metalmx_state::zram_w)).umask32(0x00ff00ff);
+	map(0xfc1000, 0xfc1fff).ram();
+	map(0xfc8000, 0xfc8003).nopw();    // Zero power RAM write protect
+	map(0xfcc000, 0xfcc003).nopw();    // Zero power RAM write enable
 	map(0xfd0000, 0xffffff).ram();         // Scratch RAM
 }
 
@@ -576,14 +844,19 @@ void metalmx_state::main_map(address_map &map)
 
 void metalmx_state::adsp_program_map(address_map &map)
 {
-	map(0x0000, 0x03ff).ram().share(m_adsp_internal_program_ram);
+	// The network code needs twice the memory documented for the ADSP-2105, i.e. what an ADSP-2101 has
+	map(0x0000, 0x07ff).ram().share(m_adsp_internal_program_ram);
 }
 
 void metalmx_state::adsp_data_map(address_map &map)
 {
-	map(0x3800, 0x39ff).ram();
-	map(0x2000, 0x2007).ram();
-	map(0x3fe0, 0x3fff).ram(); // TODO: CPU control registers
+	map(0x2000, 0x2007).w(FUNC(metalmx_state::adsp_control_w));
+	map(0x2000, 0x2000).r(FUNC(metalmx_state::adsp_command_r));
+	map(0x2010, 0x2010).w(FUNC(metalmx_state::adsp_reply_w));
+	map(0x2011, 0x2011).r(FUNC(metalmx_state::adsp_status_r));
+	map(0x3800, 0x3bff).ram();
+	map(0x3fe0, 0x3ffe).ram(); // TODO: CPU control registers
+	map(0x3fff, 0x3fff).w(FUNC(metalmx_state::adsp_sysctrl_w));
 }
 
 
@@ -717,6 +990,47 @@ static INPUT_PORTS_START( metalmx )
 	PORT_BIT( 0x20000000, IP_ACTIVE_LOW, IPT_UNKNOWN )
 	PORT_BIT( 0x40000000, IP_ACTIVE_LOW, IPT_UNKNOWN )
 	PORT_BIT( 0x80000000, IP_ACTIVE_LOW, IPT_UNKNOWN )
+
+	PORT_START("SIDE")
+	PORT_CONFNAME( 0x01, 0x01, "Cabinet Side" )
+	PORT_CONFSETTING(    0x01, "Left (Master)" )
+	PORT_CONFSETTING(    0x00, "Right (Slave)" )
+
+	PORT_START("ADC8.0")
+	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
+
+	PORT_START("ADC8.1")
+	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
+
+	PORT_START("ADC8.2")
+	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
+
+	PORT_START("ADC8.3")
+	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
+
+	PORT_START("ADC8.4")
+	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
+
+	PORT_START("ADC8.5")
+	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
+
+	PORT_START("ADC8.6")
+	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
+
+	PORT_START("ADC8.7")
+	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
+
+	PORT_START("ADC12.0")
+	PORT_BIT( 0xfff, 0x800, IPT_UNKNOWN )
+
+	PORT_START("ADC12.1")
+	PORT_BIT( 0xfff, 0x800, IPT_UNKNOWN )
+
+	PORT_START("ADC12.2")
+	PORT_BIT( 0xfff, 0x800, IPT_UNKNOWN )
+
+	PORT_START("ADC12.3")
+	PORT_BIT( 0xfff, 0x800, IPT_UNKNOWN )
 INPUT_PORTS_END
 
 
@@ -742,11 +1056,23 @@ void metalmx_state::metalmx(machine_config &config)
 	m_gsp->set_pixels_per_clock(2);
 	m_gsp->output_int().set_inputline("maincpu", 4);
 
+	// shared by the math DSPs and CAGE
+	INPUT_MERGER_ANY_HIGH(config, m_irq3).output_handler().set_inputline(m_maincpu, M68K_IRQ_3);
+
+	M48T02(config, m_timekeeper, 0);
+	NVRAM(config, "zram", nvram_device::DEFAULT_ALL_0);
+
+	TIMER(config, m_irq_timer).configure_periodic(FUNC(metalmx_state::irq_timer), attotime::from_msec(1));
+
+	config.set_maximum_quantum(attotime::from_hz(10000));
+
 	DSP32C(config, m_dsp32c[0], 40'000'000);      // Unverified
 	m_dsp32c[0]->set_addrmap(AS_PROGRAM, &metalmx_state::dsp32c_1_map);
+	m_dsp32c[0]->out_cb().set([this] (uint32_t data) { m_irq3->in_w<0>(data & DSP32_OUTPUT_PIF ? 1 : 0); });
 
 	DSP32C(config, m_dsp32c[1], 40'000'000);      // Unverified
 	m_dsp32c[1]->set_addrmap(AS_PROGRAM, &metalmx_state::dsp32c_2_map);
+	m_dsp32c[1]->out_cb().set([this] (uint32_t data) { m_irq3->in_w<1>(data & DSP32_OUTPUT_PIF ? 1 : 0); });
 
 	screen_device &screen(SCREEN(config, "screen"));
 	screen.set_refresh_hz(60);
@@ -773,17 +1099,31 @@ void metalmx_state::metalmx(machine_config &config)
 }
 
 
-void metalmx_state::init_metalmx()
+void metalmx_state::machine_start()
 {
-	uint8_t *adsp_boot = (uint8_t*)memregion("adsp")->base();
-
-	m_adsp->load_boot_data(adsp_boot, m_adsp_internal_program_ram);
+	save_item(NAME(m_net_command));
+	save_item(NAME(m_net_reply));
+	save_item(NAME(m_net_command_full));
+	save_item(NAME(m_net_reply_full));
+	save_item(NAME(m_net_irq));
+	save_item(NAME(m_net_read_irq));
+	save_item(NAME(m_adc_latch));
+	save_item(NAME(m_adc12_data));
+	save_item(NAME(m_timer_latch));
 }
 
 void metalmx_state::machine_reset()
 {
 	m_dsp32c[0]->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);
 	m_dsp32c[1]->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);
+
+	m_net_command_full = false;
+	m_net_reply_full = false;
+	m_net_irq = false;
+	m_net_read_irq = false;
+	m_adc_latch = 0;
+	m_timer_latch = 0;
+	adsp_boot(0);
 }
 
 
@@ -808,7 +1148,7 @@ ROM_START( metalmx )
 	ROM_LOAD32_BYTE( "tgs665e.2", 0x200002, 0x80000, CRC(3f965f1a) SHA1(7333e1cd5a9428d78236a5532b6a60203fd1485b) )
 	ROM_LOAD32_BYTE( "tgs665e.3", 0x200003, 0x80000, CRC(bb0ea984) SHA1(92a273675b32a2e1782012d49a404c9e8658eb2d) )
 
-	ROM_REGION( 0x10000, "adsp", 0 )
+	ROM_REGION( 0x10000, "adspboot", 0 )
 	ROM_LOAD( "103-2308.bin", 0x00000, 0x10000, CRC(af1781d0) SHA1(f3f69e2fd83a949b447b71410ba9e165229e5aad) )
 
 	ROM_REGION( 0x80000, "mcube_pals", 0 )
@@ -820,23 +1160,23 @@ ROM_START( metalmx )
 	ROM_REGION32_LE( 0x200000, "cage:boot", 0 )
 	ROM_LOAD32_BYTE( "bootmetl.r34", 0x00000, 0x80000, CRC(ec799644) SHA1(32c77abb70fee1da8e3d7141bce2032e73e0eb35) )
 
-	ROM_REGION32_LE( 0x80000, "cage", 0 )
-	ROM_LOAD( "datametl.0", 0x00000, 0x80000, CRC(004dc445) SHA1(e52e539cc38afa917d1c769f9ad1794f4bd833b2) )
-	ROM_LOAD( "datametl.1", 0x00000, 0x80000, CRC(e0465fc5) SHA1(cd8584e48b6cf33bc103cdfdb68d32eef3f2bec5) )
-	ROM_LOAD( "datametl.2", 0x00000, 0x80000, CRC(2fb4b470) SHA1(b5ec1f9579200684cfd7e46c7774687df9330e19) )
-	ROM_LOAD( "datametl.3", 0x00000, 0x80000, CRC(00f2bab2) SHA1(20ee4b185c9ac637be28cdc96c003c8f3c7ba3ee) )
-	ROM_LOAD( "datametl.4", 0x00000, 0x80000, CRC(45f3d3ed) SHA1(cc83e61f4572ebe0a32c12b7c463daa1db0b7d09) )
-	ROM_LOAD( "datametl.5", 0x00000, 0x80000, CRC(866bad4d) SHA1(67ed2f183a8e0424ca8963032d34c24c1f0a1e9a) )
-	ROM_LOAD( "datametl.6", 0x00000, 0x80000, CRC(82c52a2f) SHA1(4250749c5e7281248315986150040f00529439c4) )
-	ROM_LOAD( "datametl.7", 0x00000, 0x80000, CRC(6d4f81ab) SHA1(94fcad3f9348e95022327562803583b2e0b94caa) )
-	ROM_LOAD( "datametl.8", 0x00000, 0x80000, CRC(697dda37) SHA1(2d5b8c1c5ce52f10472c3bb0c4aa3d14cb67be27) )
-	ROM_LOAD( "datametl.9", 0x00000, 0x80000, CRC(a54ab7a9) SHA1(c2cba71188aec74766413961aa78444e64005634) )
-	ROM_LOAD( "datametl.10",0x00000, 0x80000, CRC(532ace72) SHA1(84f3b112a7edba794c9ce7fdd0d81c57157203c8) )
-	ROM_LOAD( "datametl.11",0x00000, 0x80000, CRC(3a7ce25d) SHA1(2dc4cad858207b645b4cb71ce5be74e3ce5383d3) )
-	ROM_LOAD( "datametl.12",0x00000, 0x80000, CRC(13b2b1c7) SHA1(ab37b04e04b8a6a6929e5f039c2bcf6fbd330545) )
-	ROM_LOAD( "datametl.13",0x00000, 0x80000, CRC(e8894400) SHA1(7c094502404b897347950f943c79f6fa80c984a1) )
-	ROM_LOAD( "datametl.14",0x00000, 0x80000, CRC(709df01f) SHA1(639d8d4cf79ae7e0406d11ed1c475986f3e595f6) )
-	ROM_LOAD( "datametl.15",0x00000, 0x80000, CRC(c55dbfbf) SHA1(63de1b24f5024e94601bcdffa7a3e418a195342f) )
+	ROM_REGION32_LE( 0x1000000, "cage", ROMREGION_ERASE00 )
+	ROM_LOAD32_BYTE( "datametl.0", 0x000000, 0x80000, CRC(004dc445) SHA1(e52e539cc38afa917d1c769f9ad1794f4bd833b2) )
+	ROM_LOAD32_BYTE( "datametl.1", 0x000001, 0x80000, CRC(e0465fc5) SHA1(cd8584e48b6cf33bc103cdfdb68d32eef3f2bec5) )
+	ROM_LOAD32_BYTE( "datametl.2", 0x000002, 0x80000, CRC(2fb4b470) SHA1(b5ec1f9579200684cfd7e46c7774687df9330e19) )
+	ROM_LOAD32_BYTE( "datametl.3", 0x000003, 0x80000, CRC(00f2bab2) SHA1(20ee4b185c9ac637be28cdc96c003c8f3c7ba3ee) )
+	ROM_LOAD32_BYTE( "datametl.4", 0x200000, 0x80000, CRC(45f3d3ed) SHA1(cc83e61f4572ebe0a32c12b7c463daa1db0b7d09) )
+	ROM_LOAD32_BYTE( "datametl.5", 0x200001, 0x80000, CRC(866bad4d) SHA1(67ed2f183a8e0424ca8963032d34c24c1f0a1e9a) )
+	ROM_LOAD32_BYTE( "datametl.6", 0x200002, 0x80000, CRC(82c52a2f) SHA1(4250749c5e7281248315986150040f00529439c4) )
+	ROM_LOAD32_BYTE( "datametl.7", 0x200003, 0x80000, CRC(6d4f81ab) SHA1(94fcad3f9348e95022327562803583b2e0b94caa) )
+	ROM_LOAD32_BYTE( "datametl.8", 0x400000, 0x80000, CRC(697dda37) SHA1(2d5b8c1c5ce52f10472c3bb0c4aa3d14cb67be27) )
+	ROM_LOAD32_BYTE( "datametl.9", 0x400001, 0x80000, CRC(a54ab7a9) SHA1(c2cba71188aec74766413961aa78444e64005634) )
+	ROM_LOAD32_BYTE( "datametl.10",0x400002, 0x80000, CRC(532ace72) SHA1(84f3b112a7edba794c9ce7fdd0d81c57157203c8) )
+	ROM_LOAD32_BYTE( "datametl.11",0x400003, 0x80000, CRC(3a7ce25d) SHA1(2dc4cad858207b645b4cb71ce5be74e3ce5383d3) )
+	ROM_LOAD32_BYTE( "datametl.12",0x600000, 0x80000, CRC(13b2b1c7) SHA1(ab37b04e04b8a6a6929e5f039c2bcf6fbd330545) )
+	ROM_LOAD32_BYTE( "datametl.13",0x600001, 0x80000, CRC(e8894400) SHA1(7c094502404b897347950f943c79f6fa80c984a1) )
+	ROM_LOAD32_BYTE( "datametl.14",0x600002, 0x80000, CRC(709df01f) SHA1(639d8d4cf79ae7e0406d11ed1c475986f3e595f6) )
+	ROM_LOAD32_BYTE( "datametl.15",0x600003, 0x80000, CRC(c55dbfbf) SHA1(63de1b24f5024e94601bcdffa7a3e418a195342f) )
 
 	ROM_REGION( 0x80000, "cage_rom_pals", 0 )
 	ROM_LOAD( "103-1500.bin",  0x000, 0x117, CRC(9883af90) SHA1(62b4a0cce5832628149c48e6810055ad3919cc5b) )
@@ -862,23 +1202,23 @@ ROM_START( metalmx )
 /* ------------------------------------------------
     TGS A051985
 -------------------------------------------------*/
-	ROM_REGION( 0x100000, "tex", 0 )
-	ROM_LOAD16_BYTE( "tex0h.bin", 0x00001, 0x80000, CRC(b4dc459e) SHA1(cd2c6616951bdedeb5bb0c81179b4eee42ed5148) )
-	ROM_LOAD16_BYTE( "tex0l.bin", 0x00000, 0x80000, CRC(370f9dca) SHA1(e26633f0f78f821fc59d8070ad927507f33d04d2) )
-	ROM_LOAD16_BYTE( "tex1h.bin", 0x00001, 0x80000, CRC(e9224c54) SHA1(741f34cfad23d54c5bb70536489d661e7a505812) )
-	ROM_LOAD16_BYTE( "tex1l.bin", 0x00000, 0x80000, CRC(0cb0c44b) SHA1(463736719dc0d00df8b22455effb17d00355ffd7) )
-	ROM_LOAD16_BYTE( "tex2h.bin", 0x00001, 0x80000, CRC(f7096b75) SHA1(cf976039e8c0e4a5b5155fa4f108ae6a19712dc8) )
-	ROM_LOAD16_BYTE( "tex2l.bin", 0x00000, 0x80000, CRC(33c47b1e) SHA1(20f6aff0ef31d71244ce3d0277d264fac7fa5229) )
-	ROM_LOAD16_BYTE( "tex3h.bin", 0x00001, 0x80000, CRC(0cf25571) SHA1(08d78dfcb80742fb1f15b92e2f686b554109b01b) )
-	ROM_LOAD16_BYTE( "tex3l.bin", 0x00000, 0x80000, CRC(56ab7d89) SHA1(0f88bba8b685f4cc7264ce042b3950dbaadbb495) )
-	ROM_LOAD16_BYTE( "tex4h.bin", 0x00001, 0x80000, CRC(900d9ecf) SHA1(d0f0cb6dcfc25cd0ff10716d8242a82e4b000773) )
-	ROM_LOAD16_BYTE( "tex4l.bin", 0x00000, 0x80000, CRC(d87d909c) SHA1(0eb26e37449ffd3d5a132189cdcbfc9129808c50) )
-	ROM_LOAD16_BYTE( "tex5h.bin", 0x00001, 0x80000, CRC(7fcf4516) SHA1(4bd307afda9f499d26c9a802775bf57989fd7376) )
-	ROM_LOAD16_BYTE( "tex5l.bin", 0x00000, 0x80000, CRC(da3fa060) SHA1(338dc2510a0fbb242c054b03264bd88ba9aa152f) )
-	ROM_LOAD16_BYTE( "tex6h.bin", 0x00001, 0x80000, CRC(b6e6a0b3) SHA1(e302c997be5a612b37bb947245331d2f941df8fa) )
-	ROM_LOAD16_BYTE( "tex6l.bin", 0x00000, 0x80000, CRC(c0b0638f) SHA1(11805da9efff04ec835042c91cec861a80f27b6d) )
-	ROM_LOAD16_BYTE( "tex7h.bin", 0x00001, 0x80000, CRC(ef32fb90) SHA1(393c0f219ff550c9e9d60dbd872349d770c33580) )
-	ROM_LOAD16_BYTE( "tex7l.bin", 0x00000, 0x80000, CRC(d9278afd) SHA1(6d86e0608cbb7697d63d3dbb74365d46be74074b) )
+	ROM_REGION( 0x800000, "tex", 0 )
+	ROM_LOAD16_BYTE( "tex0h.bin", 0x000001, 0x80000, CRC(b4dc459e) SHA1(cd2c6616951bdedeb5bb0c81179b4eee42ed5148) )
+	ROM_LOAD16_BYTE( "tex0l.bin", 0x000000, 0x80000, CRC(370f9dca) SHA1(e26633f0f78f821fc59d8070ad927507f33d04d2) )
+	ROM_LOAD16_BYTE( "tex1h.bin", 0x100001, 0x80000, CRC(e9224c54) SHA1(741f34cfad23d54c5bb70536489d661e7a505812) )
+	ROM_LOAD16_BYTE( "tex1l.bin", 0x100000, 0x80000, CRC(0cb0c44b) SHA1(463736719dc0d00df8b22455effb17d00355ffd7) )
+	ROM_LOAD16_BYTE( "tex2h.bin", 0x200001, 0x80000, CRC(f7096b75) SHA1(cf976039e8c0e4a5b5155fa4f108ae6a19712dc8) )
+	ROM_LOAD16_BYTE( "tex2l.bin", 0x200000, 0x80000, CRC(33c47b1e) SHA1(20f6aff0ef31d71244ce3d0277d264fac7fa5229) )
+	ROM_LOAD16_BYTE( "tex3h.bin", 0x300001, 0x80000, CRC(0cf25571) SHA1(08d78dfcb80742fb1f15b92e2f686b554109b01b) )
+	ROM_LOAD16_BYTE( "tex3l.bin", 0x300000, 0x80000, CRC(56ab7d89) SHA1(0f88bba8b685f4cc7264ce042b3950dbaadbb495) )
+	ROM_LOAD16_BYTE( "tex4h.bin", 0x400001, 0x80000, CRC(900d9ecf) SHA1(d0f0cb6dcfc25cd0ff10716d8242a82e4b000773) )
+	ROM_LOAD16_BYTE( "tex4l.bin", 0x400000, 0x80000, CRC(d87d909c) SHA1(0eb26e37449ffd3d5a132189cdcbfc9129808c50) )
+	ROM_LOAD16_BYTE( "tex5h.bin", 0x500001, 0x80000, CRC(7fcf4516) SHA1(4bd307afda9f499d26c9a802775bf57989fd7376) )
+	ROM_LOAD16_BYTE( "tex5l.bin", 0x500000, 0x80000, CRC(da3fa060) SHA1(338dc2510a0fbb242c054b03264bd88ba9aa152f) )
+	ROM_LOAD16_BYTE( "tex6h.bin", 0x600001, 0x80000, CRC(b6e6a0b3) SHA1(e302c997be5a612b37bb947245331d2f941df8fa) )
+	ROM_LOAD16_BYTE( "tex6l.bin", 0x600000, 0x80000, CRC(c0b0638f) SHA1(11805da9efff04ec835042c91cec861a80f27b6d) )
+	ROM_LOAD16_BYTE( "tex7h.bin", 0x700001, 0x80000, CRC(ef32fb90) SHA1(393c0f219ff550c9e9d60dbd872349d770c33580) )
+	ROM_LOAD16_BYTE( "tex7l.bin", 0x700000, 0x80000, CRC(d9278afd) SHA1(6d86e0608cbb7697d63d3dbb74365d46be74074b) )
 
 	ROM_REGION( 0x80000, "proms", 0 )
 	ROM_LOAD( "blue.bpr",  0x000, 0x200, CRC(58e48ec5) SHA1(b2dfc6ad2b60fa3d9898c5d7a5fcc65af39117a1) )
@@ -905,4 +1245,4 @@ ROM_END
  *
  *************************************/
 
-GAME( 1994, metalmx, 0, metalmx, metalmx, metalmx_state, init_metalmx, ROT0, "Atari Games", "Metal Maniax (prototype)", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
+GAME( 1994, metalmx, 0, metalmx, metalmx, metalmx_state, empty_init, ROT0, "Atari Games", "Metal Maniax (prototype)", MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
