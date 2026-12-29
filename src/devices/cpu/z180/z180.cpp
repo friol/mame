@@ -827,16 +827,8 @@ void z180_device::z180_internal_port_write(uint8_t port, uint8_t data)
 
 	case 0x10:
 		LOG("Z180 TCR    wr $%02x ($%02x)\n", data,  data & ~(Z180_TCR_TIF1 | Z180_TCR_TIF0));
-		{
-			uint16_t old = m_tcr;
-			/* Force reload on state change */
-			m_tcr = (m_tcr & (Z180_TCR_TIF1 | Z180_TCR_TIF0)) | (data & ~(Z180_TCR_TIF1 | Z180_TCR_TIF0));
-			if (!(old & Z180_TCR_TDE0) && (m_tcr & Z180_TCR_TDE0))
-				m_tmdr_value[0] = m_rldr[0].w;
-			if (!(old & Z180_TCR_TDE1) && (m_tcr & Z180_TCR_TDE1))
-				m_tmdr_value[1] = m_rldr[1].w;
-		}
-
+		/* TDE only starts and stops the count: TMDR is reloaded from RLDR on underflow, not when the timer is started */
+		m_tcr = (m_tcr & (Z180_TCR_TIF1 | Z180_TCR_TIF0)) | (data & ~(Z180_TCR_TIF1 | Z180_TCR_TIF0));
 		break;
 
 	case 0x14:
