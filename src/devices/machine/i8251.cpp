@@ -1081,7 +1081,7 @@ void v5x_scu_device::write(offs_t offset, uint8_t data)
 	switch (offset)
 	{
 	case 0: data_w(data); break;
-	case 1: control_w(data); break;
+	case 1: command_w(data & 0x3f); break; // separate from the mode register, may be written first
 	case 2: mode_w(data); break;
 	case 3: simk_w(data); break;
 	}
