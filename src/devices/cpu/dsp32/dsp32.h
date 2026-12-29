@@ -18,8 +18,8 @@
 //**************************************************************************
 
 // IRQ sources
-const int DSP32_IRQ0        = 0;        // IRQ0
-const int DSP32_IRQ1        = 1;        // IRQ1
+const int DSP32_IRQ0        = 0;        // IREQ1 pin
+const int DSP32_IRQ1        = 1;        // IREQ2 pin
 
 // pin signal bits
 const int DSP32_OUTPUT_PIF  = 0x01;
@@ -414,6 +414,7 @@ protected:
 	int             m_lastp;
 	int             m_icount;
 	uint8_t           m_lastpins;
+	bool              m_ireq[2];      // external interrupt pins, true = asserted (low)
 	uint32_t          m_ppc;
 	memory_access<24, 2, 0, ENDIANNESS_LITTLE>::cache m_cache;
 	memory_access<24, 2, 0, ENDIANNESS_LITTLE>::specific m_program;

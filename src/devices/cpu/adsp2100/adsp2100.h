@@ -497,7 +497,12 @@ public:
 	// construction/destruction
 	adsp2101_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
 
+	// SPORT1 configured as a serial port: its interrupts are latched whatever ICNTL says
+	void set_sport1_serial(bool state) { m_sport1_serial = state; }
+
 protected:
+	virtual void device_start() override ATTR_COLD;
+
 	adsp2101_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, uint32_t chiptype);
 
 	// device_memory_interface overrides
@@ -506,6 +511,9 @@ protected:
 	// interrupts
 	virtual bool generate_irq(int which, int indx) override;
 	virtual void check_irqs() override;
+
+private:
+	bool m_sport1_serial;
 };
 
 

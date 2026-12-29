@@ -1024,25 +1024,41 @@ void dsp32c_device::goto_fbs(uint32_t op)
 
 void dsp32c_device::goto_irq1lo(uint32_t op)
 {
-	unimplemented(op);
+	if (m_ireq[DSP32_IRQ0])
+	{
+		execute_one();
+		PC = TRUNCATE24(REG24((op >> 16) & 0x1f) + (int16_t)op);
+	}
 }
 
 
 void dsp32c_device::goto_irq1hi(uint32_t op)
 {
-	unimplemented(op);
+	if (!m_ireq[DSP32_IRQ0])
+	{
+		execute_one();
+		PC = TRUNCATE24(REG24((op >> 16) & 0x1f) + (int16_t)op);
+	}
 }
 
 
 void dsp32c_device::goto_irq2lo(uint32_t op)
 {
-	unimplemented(op);
+	if (m_ireq[DSP32_IRQ1])
+	{
+		execute_one();
+		PC = TRUNCATE24(REG24((op >> 16) & 0x1f) + (int16_t)op);
+	}
 }
 
 
 void dsp32c_device::goto_irq2hi(uint32_t op)
 {
-	unimplemented(op);
+	if (!m_ireq[DSP32_IRQ1])
+	{
+		execute_one();
+		PC = TRUNCATE24(REG24((op >> 16) & 0x1f) + (int16_t)op);
+	}
 }
 
 

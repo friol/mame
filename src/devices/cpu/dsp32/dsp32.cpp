@@ -174,6 +174,7 @@ dsp32c_device::dsp32c_device(const machine_config &mconfig, const char *tag, dev
 		m_lastp(0),
 		m_icount(0),
 		m_lastpins(0),
+		m_ireq{ false, false },
 		m_ppc(0),
 		m_output_pins_changed(*this)
 {
@@ -261,6 +262,7 @@ void dsp32c_device::device_start()
 	save_item(NAME(m_obuf));
 	save_item(NAME(m_osr));
 	save_item(NAME(m_lastpins));
+	save_item(NAME(m_ireq));
 	save_item(NAME(m_ppc));
 }
 
@@ -557,6 +559,9 @@ uint32_t dsp32c_device::execute_max_cycles() const noexcept
 
 void dsp32c_device::execute_set_input(int inputnum, int state)
 {
+	// interrupts are not taken, but the pins can be tested by conditional jumps
+	if (inputnum == DSP32_IRQ0 || inputnum == DSP32_IRQ1)
+		m_ireq[inputnum] = state != CLEAR_LINE;
 }
 
 

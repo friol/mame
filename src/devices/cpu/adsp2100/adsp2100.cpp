@@ -271,7 +271,15 @@ adsp2101_device::adsp2101_device(const machine_config &mconfig, const char *tag,
 
 adsp2101_device::adsp2101_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, uint32_t chiptype)
 	: adsp21xx_device(mconfig, type, tag, owner, clock, chiptype)
+	, m_sport1_serial(false)
 { }
+
+void adsp2101_device::device_start()
+{
+	adsp21xx_device::device_start();
+
+	save_item(NAME(m_sport1_serial));
+}
 
 adsp2104_device::adsp2104_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: adsp2101_device(mconfig, ADSP2104, tag, owner, clock, CHIP_TYPE_ADSP2104)
@@ -1005,12 +1013,12 @@ void adsp2101_device::check_irqs()
 		return;
 
 	// check IRQ1/SPORT1 transmit
-	check = (m_icntl & 2) ? m_irq_latch[ADSP2101_IRQ1] : m_irq_state[ADSP2101_IRQ1];
+	check = (m_sport1_serial || (m_icntl & 2)) ? m_irq_latch[ADSP2101_IRQ1] : m_irq_state[ADSP2101_IRQ1];
 	if (check && generate_irq(ADSP2101_IRQ1, 3))
 		return;
 
 	// check IRQ0/SPORT1 receive
-	check = (m_icntl & 1) ? m_irq_latch[ADSP2101_IRQ0] : m_irq_state[ADSP2101_IRQ0];
+	check = (m_sport1_serial || (m_icntl & 1)) ? m_irq_latch[ADSP2101_IRQ0] : m_irq_state[ADSP2101_IRQ0];
 	if (check && generate_irq(ADSP2101_IRQ0, 4))
 		return;
 

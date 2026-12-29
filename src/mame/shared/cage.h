@@ -32,6 +32,13 @@ public:
 	void set_speedup(offs_t speedup) { m_speedup = speedup; }
 	auto irq_handler() { return m_irqhandler.bind(); }
 
+	// for several boards that share one copy of the ROMs
+	template <typename T, typename U> void set_rom_regions(T &&boot, U &&main)
+	{
+		m_bootrom.set_tag(std::forward<T>(boot));
+		m_mainrom.set_tag(std::forward<U>(main));
+	}
+
 	void reset_w(int state);
 
 	uint16_t main_r();
