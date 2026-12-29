@@ -400,7 +400,7 @@ private:
 	TIMER_DEVICE_CALLBACK_MEMBER(adsp_sport_tick);
 
 	void cage_irq_callback(uint8_t data);
-	uint32_t screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect);
+	TMS340X0_SCANLINE_IND16_CB_MEMBER(scanline_update);
 	void adsp_data_map(address_map &map) ATTR_COLD;
 	void adsp_program_map(address_map &map) ATTR_COLD;
 	void dsp32c_1_map(address_map &map) ATTR_COLD;
@@ -462,24 +462,18 @@ metalmx_side_device::metalmx_side_device(const machine_config &mconfig, const ch
  *
  *************************************/
 
-uint32_t metalmx_side_device::screen_update(screen_device &screen, bitmap_ind16 &bitmap, const rectangle &cliprect)
+TMS340X0_SCANLINE_IND16_CB_MEMBER(metalmx_side_device::scanline_update)
 {
-	// TODO: TMS34020 should take care of this
+	// 16 bits per pixel; the game flips between two pages, 80000 bytes apart
+	uint32_t address = ((uint32_t(params->rowaddr) << 16) | params->coladdr) >> 5;
+	uint16_t *dest = &bitmap.pix(scanline, params->heblnk);
 
-//  uint32_t *src_base = &gsp_vram[(vreg_base[0x40/4] & 0x40) ? 0x20000 : 0];
-	uint32_t const *const src_base = &m_gsp_vram[0];
-
-	for (int y = (std::max)(0, cliprect.top()); y <= (std::min)(383, cliprect.bottom()); ++y)
+	for (int x = params->heblnk; x < params->hsblnk; x += 2)
 	{
-		uint16_t *pix = &bitmap.pix(y);
-		for (int x = 0; x < 256; x++)
-		{
-			*pix++ = src_base[256 * y + x] & 0xffff;
-			*pix++ = src_base[256 * y + x] >> 16;
-		}
+		uint32_t const data = m_gsp_vram[address++ & 0x3ffff];
+		*dest++ = data & 0xffff;
+		*dest++ = data >> 16;
 	}
-
-	return 0;
 }
 
 
@@ -1357,8 +1351,9 @@ void metalmx_side_device::device_add_mconfig(machine_config &config)
 	TMS34020(config, m_gsp, 40'000'000);         // Unverified
 	m_gsp->set_addrmap(AS_PROGRAM, &metalmx_side_device::gsp_map);
 	m_gsp->set_halt_on_reset(true);
-	m_gsp->set_pixel_clock(4'000'000);
+	m_gsp->set_pixel_clock(8'000'000);         // Unverified, gives 60Hz
 	m_gsp->set_pixels_per_clock(2);
+	m_gsp->set_scanline_ind16_callback(FUNC(metalmx_side_device::scanline_update));
 	m_gsp->set_screen("screen");
 	m_gsp->output_int().set_inputline(m_maincpu, M68K_IRQ_4);
 
@@ -1379,11 +1374,8 @@ void metalmx_side_device::device_add_mconfig(machine_config &config)
 	m_dsp32c[1]->out_cb().set([this] (uint32_t data) { m_irq3->in_w<1>(data & DSP32_OUTPUT_PIF ? 1 : 0); });
 
 	screen_device &screen(SCREEN(config, "screen"));
-	screen.set_refresh_hz(60);
-	screen.set_vblank_time(ATTOSECONDS_IN_USEC(0));
-	screen.set_size(512, 384);
-	screen.set_visarea(0, 511, 0, 383);
-	screen.set_screen_update(FUNC(metalmx_side_device::screen_update));
+	screen.set_raw(16'000'000, 640, 114, 626, 417, 29, 413); // as programmed by the game
+	screen.set_screen_update(m_gsp, FUNC(tms34020_device::tms340x0_ind16));
 	screen.set_palette("palette");
 	screen.screen_vblank().set(FUNC(metalmx_side_device::vblank_w));
 
