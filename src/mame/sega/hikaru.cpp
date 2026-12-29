@@ -407,9 +407,382 @@ Notes:
 #include "sound/aica.h"
 #include "m3comm.h"
 
+#include "corefloat.h"
+#include "endianness.h"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <vector>
+
+#define LOG_2D (1U << 1)
+
+#define VERBOSE (0)
+#include "logmacro.h"
+
 namespace {
 
 #define CPU_CLOCK (200000000)
+
+/*
+    Antarctic triangle rasterizer
+
+    Triangles are collected while the display list is parsed, then drawn from the lowest to the
+    highest viewport priority: opaque meshes first, translucent ones after them in list order.
+    The screen is split in horizontal bands, drawn by worker threads while emulation goes on.
+    Call wait() before touching the picture or the textures.
+
+    TODO: fog, texture wrap modes, depth functions, culling
+*/
+
+struct hikaru_mesh
+{
+	const uint16_t *tex;        // texture bank, or nullptr if untextured
+	const uint16_t *mips;       // smaller levels of the same bank
+	uint32_t basex, basey;      // position in the bank, in pixels
+	uint32_t umask, vmask;
+	uint8_t maxlevel;           // smallest mipmap available
+	uint8_t format;             // 0 - ABGR1555, 1 - ABGR4444, 2 - 4bpp intensity
+	bool translucent;
+	uint8_t alpha;
+	uint8_t color[3];           // R, G, B
+	uint8_t specular[3];
+	bool lit;                   // use the vertex colors
+	uint8_t priority;
+	rectangle clip;
+};
+
+class hikaru_renderer
+{
+public:
+	static constexpr int WIDTH = 640;
+	static constexpr int HEIGHT = 480;
+
+	static constexpr int PARAMS = 7;
+
+	// texture banks are 2048x1024, level n is stored as a bank scaled down by 2^n
+	static constexpr int MAX_LEVEL = 7;
+	static constexpr uint32_t MIPS_SIZE = 2048 * 1024 / 3 + 1;
+	static constexpr uint32_t level_offset(int level)
+	{
+		uint32_t offset = 0;
+		for (int i = 1; i < level; i++)
+			offset += (2048 * 1024) >> (i * 2);
+		return offset;
+	}
+
+	struct vertex_t
+	{
+		float x, y;
+		float p[PARAMS];        // 1/z, then u, v, light R, G, B and specular intensity divided by z
+	};
+
+	hikaru_renderer()
+		: m_bitmap(WIDTH, HEIGHT)
+		, m_depth(WIDTH * HEIGHT)
+		, m_queue(osd_work_queue_alloc(WORK_QUEUE_FLAG_MULTI | WORK_QUEUE_FLAG_HIGH_FREQ | WORK_QUEUE_FLAG_COARSE))
+	{
+		m_bitmap.fill(0);
+		for (int i = 0; i < 0x10000; i++)
+		{
+			m_abgr1555[i] = rgb_t(BIT(i, 15) ? 0xff : 0, pal5bit(i), pal5bit(i >> 5), pal5bit(i >> 10));
+			m_abgr4444[i] = rgb_t(pal4bit(i >> 12), pal4bit(i), pal4bit(i >> 4), pal4bit(i >> 8));
+		}
+		for (int i = 0; i <= MAX_LEVEL; i++)
+			m_level_offset[i] = level_offset(i);
+	}
+
+	~hikaru_renderer()
+	{
+		wait();
+		osd_work_queue_free(m_queue);
+	}
+
+	bitmap_rgb32 &bitmap() { return m_bitmap; }
+
+	void wait()
+	{
+		while (!osd_work_queue_wait(m_queue, osd_ticks_per_second())) { }
+	}
+
+	void begin()
+	{
+		wait();
+		m_meshes.clear();
+		m_tris.clear();
+	}
+
+	void add_mesh(const hikaru_mesh &mesh) { m_meshes.push_back(mesh); }
+
+	void add_triangle(const vertex_t &a, const vertex_t &b, const vertex_t &c)
+	{
+		const vertex_t *v[3] = { &a, &b, &c };
+		if (v[1]->y < v[0]->y) std::swap(v[0], v[1]);
+		if (v[2]->y < v[1]->y) std::swap(v[1], v[2]);
+		if (v[1]->y < v[0]->y) std::swap(v[0], v[1]);
+
+		const double x1 = double(v[1]->x) - v[0]->x, y1 = double(v[1]->y) - v[0]->y;
+		const double x2 = double(v[2]->x) - v[0]->x, y2 = double(v[2]->y) - v[0]->y;
+		const double det = x1 * y2 - x2 * y1;
+		if (!(std::abs(det) > 1e-9)) // also rejects NaN
+			return;
+
+		// a line is covered if its center is
+		const rectangle &clip = m_meshes.back().clip;
+		triangle tri;
+		tri.top = int(std::ceil(std::clamp<double>(v[0]->y - 0.5, clip.top(), clip.bottom() + 1)));
+		tri.bottom = int(std::ceil(std::clamp<double>(v[2]->y - 0.5, clip.top(), clip.bottom() + 1))) - 1;
+		if (tri.top > tri.bottom)
+			return;
+
+		for (int i = 0; i < 3; i++)
+		{
+			tri.x[i] = v[i]->x;
+			tri.y[i] = v[i]->y;
+		}
+		for (int i = 0; i < (m_meshes.back().lit ? PARAMS : 3); i++)
+		{
+			const double p1 = double(v[1]->p[i]) - v[0]->p[i];
+			const double p2 = double(v[2]->p[i]) - v[0]->p[i];
+			tri.start[i] = v[0]->p[i];
+			tri.dx[i] = (p1 * y2 - p2 * y1) / det;
+			tri.dy[i] = (p2 * x1 - p1 * x2) / det;
+		}
+		tri.mesh = m_meshes.size() - 1;
+		m_tris.push_back(tri);
+	}
+
+	// start drawing, returns immediately
+	void finish()
+	{
+		// sort by priority and pass, keeping the list order
+		for (auto &pass : m_order)
+			pass.clear();
+		for (uint32_t i = 0; i < m_tris.size(); i++)
+		{
+			const hikaru_mesh &mesh = m_meshes[m_tris[i].mesh];
+			m_order[mesh.priority * 2 + (mesh.translucent ? 1 : 0)].push_back(i);
+		}
+		for (int i = 0; i < BANDS; i++)
+		{
+			m_bands[i].renderer = this;
+			m_bands[i].top = i * BAND_HEIGHT;
+		}
+		osd_work_item_queue_multiple(m_queue, &hikaru_renderer::draw_band, BANDS, m_bands, sizeof(m_bands[0]), WORK_ITEM_FLAG_AUTO_RELEASE);
+	}
+
+private:
+	static constexpr int BAND_HEIGHT = 16;
+	static constexpr int BANDS = HEIGHT / BAND_HEIGHT;
+
+	struct triangle
+	{
+		double x[3], y[3];      // sorted from top to bottom
+		double start[PARAMS], dx[PARAMS], dy[PARAMS];
+		int top, bottom;
+		uint32_t mesh;
+	};
+
+	struct band
+	{
+		hikaru_renderer *renderer;
+		int top;
+	};
+
+	static void *draw_band(void *param, int threadid)
+	{
+		const band &b = *reinterpret_cast<const band *>(param);
+		b.renderer->draw_band(b.top, b.top + BAND_HEIGHT - 1);
+		return nullptr;
+	}
+
+	void draw_band(int top, int bottom)
+	{
+		for (int y = top; y <= bottom; y++)
+			std::fill_n(&m_bitmap.pix(y), WIDTH, 0);
+
+		for (int priority = 0; priority < 8; priority++)
+		{
+			if (m_order[priority * 2].empty() && m_order[priority * 2 + 1].empty())
+				continue;
+			std::fill_n(&m_depth[top * WIDTH], (bottom - top + 1) * WIDTH, 0.0f);
+			for (int pass = 0; pass < 2; pass++)
+			{
+				for (const uint32_t index : m_order[priority * 2 + pass])
+				{
+					const triangle &tri = m_tris[index];
+					const int last = std::min(tri.bottom, bottom);
+					for (int y = std::max(tri.top, top); y <= last; y++)
+						scanline(tri, m_meshes[tri.mesh], y);
+				}
+			}
+		}
+	}
+
+	uint32_t fetch(const hikaru_mesh &mesh, int level, uint32_t u, uint32_t v) const
+	{
+		if (mesh.format == 2)
+		{
+			// a 2x2 block in each 16-bit word
+			const uint16_t data = mesh.tex[((((mesh.basey + (v >> 1)) & 0x3ff) << 11) | ((mesh.basex + (u >> 1)) & 0x7ff)) ^ NATIVE_ENDIAN_VALUE_LE_BE(1U, 0U)];
+			return (uint32_t(pal4bit(data >> (12 - ((v & 1) * 8 + (u & 1) * 4)))) << 24) | 0xffffff;
+		}
+
+		uint16_t data;
+		if (level == 0) // the first pixel is in the upper half of each 32-bit word
+			data = mesh.tex[((((mesh.basey + v) & 0x3ff) << 11) | ((mesh.basex + u) & 0x7ff)) ^ NATIVE_ENDIAN_VALUE_LE_BE(1U, 0U)];
+		else
+			data = mesh.mips[m_level_offset[level] + ((((mesh.basey >> level) + v) & (0x3ff >> level)) << (11 - level)) + (((mesh.basex >> level) + u) & (0x7ff >> level))];
+		return (mesh.format == 1) ? m_abgr4444[data] : m_abgr1555[data];
+	}
+
+	// bilinear filter, colors are weighted by alpha to keep transparent pixels from bleeding in
+	uint32_t sample(const hikaru_mesh &mesh, int level, float u, float v) const
+	{
+		const float scale = 256.0f / (1 << level);
+		const int32_t iu = int32_t(std::floor(u * scale)) - 128;
+		const int32_t iv = int32_t(std::floor(v * scale)) - 128;
+		const uint32_t umask = mesh.umask >> level;
+		const uint32_t vmask = mesh.vmask >> level;
+		const uint32_t u0 = (iu >> 8) & umask, u1 = (u0 + 1) & umask;
+		const uint32_t v0 = (iv >> 8) & vmask, v1 = (v0 + 1) & vmask;
+		const uint32_t fu = iu & 0xff, fv = iv & 0xff;
+
+		const uint32_t texel[4] = { fetch(mesh, level, u0, v0), fetch(mesh, level, u1, v0), fetch(mesh, level, u0, v1), fetch(mesh, level, u1, v1) };
+		uint32_t weight[4] = { (256 - fu) * (256 - fv), fu * (256 - fv), (256 - fu) * fv, fu * fv }; // total 65536
+
+		if ((texel[0] & texel[1] & texel[2] & texel[3]) >= 0xff000000)
+		{
+			uint32_t r = 0, g = 0, b = 0;
+			for (int i = 0; i < 4; i++)
+			{
+				r += BIT(texel[i], 16, 8) * weight[i];
+				g += BIT(texel[i], 8, 8) * weight[i];
+				b += BIT(texel[i], 0, 8) * weight[i];
+			}
+			return 0xff000000 | (r & 0xff0000) | ((g >> 8) & 0xff00) | (b >> 16);
+		}
+
+		uint32_t a = 0, r = 0, g = 0, b = 0;
+		for (int i = 0; i < 4; i++)
+		{
+			const uint32_t w = (weight[i] >> 4) * (texel[i] >> 24); // total 4096 * 255
+			a += w;
+			r += BIT(texel[i], 16, 8) * w;
+			g += BIT(texel[i], 8, 8) * w;
+			b += BIT(texel[i], 0, 8) * w;
+		}
+		if (!a)
+			return 0;
+		return ((a >> 12) << 24) | ((r / a) << 16) | ((g / a) << 8) | (b / a);
+	}
+
+	void scanline(const triangle &tri, const hikaru_mesh &mesh, int y)
+	{
+		const double yc = y + 0.5;
+		const auto edge = [&tri, yc] (int a, int b) { return tri.x[a] + (tri.x[b] - tri.x[a]) * ((yc - tri.y[a]) / (tri.y[b] - tri.y[a])); };
+		double left = edge(0, 2);
+		double right = (yc < tri.y[1]) ? edge(0, 1) : edge(1, 2);
+		if (right < left)
+			std::swap(left, right);
+		const int startx = int(std::ceil(std::clamp<double>(left - 0.5, mesh.clip.left(), mesh.clip.right() + 1)));
+		const int stopx = int(std::ceil(std::clamp<double>(right - 0.5, mesh.clip.left(), mesh.clip.right() + 1)));
+		if (startx >= stopx)
+			return;
+
+		const double xo = startx + 0.5 - tri.x[0], yo = yc - tri.y[0];
+		float ooz = tri.start[0] + tri.dx[0] * xo + tri.dy[0] * yo;
+		float uoz = tri.start[1] + tri.dx[1] * xo + tri.dy[1] * yo;
+		float voz = tri.start[2] + tri.dx[2] * xo + tri.dy[2] * yo;
+		const float doozdx = tri.dx[0], duozdx = tri.dx[1], dvozdx = tri.dx[2];
+
+		uint32_t *const dest = &m_bitmap.pix(y);
+		float *const depth = &m_depth[y * WIDTH];
+		float light[4] = { }, dlight[4] = { };
+		if (mesh.lit)
+		{
+			for (int i = 0; i < 4; i++)
+			{
+				light[i] = tri.start[3 + i] + tri.dx[3 + i] * xo + tri.dy[3 + i] * yo;
+				dlight[i] = tri.dx[3 + i];
+			}
+		}
+		int level = 0;
+		int levelcount = 0;
+
+		for (int x = startx; x < stopx; x++, ooz += doozdx, uoz += duozdx, voz += dvozdx)
+		{
+			// overlays are coplanar with what they cover, tolerate interpolation errors
+			if (!(ooz > 0.0f) || ooz * (1.0f + 1.0f / 65536) < depth[x])
+				continue;
+
+			uint32_t r = mesh.color[0], g = mesh.color[1], b = mesh.color[2], a = mesh.alpha;
+			const float z = 1.0f / ooz;
+			if (mesh.tex)
+			{
+				const float u = uoz * z;
+				const float v = voz * z;
+
+				// pick the mipmap from the texture area covered by the pixel, once every few pixels
+				if (mesh.maxlevel && x >= levelcount)
+				{
+					levelcount = x + 8;
+					const float dudx = (duozdx - u * doozdx) * z, dvdx = (dvozdx - v * doozdx) * z;
+					const float dudy = (float(tri.dy[1]) - u * float(tri.dy[0])) * z, dvdy = (float(tri.dy[2]) - v * float(tri.dy[0])) * z;
+					float area = std::max(dudx * dudx + dvdx * dvdx, dudy * dudy + dvdy * dvdy);
+					level = 0;
+					while (area > 2.0f && level < mesh.maxlevel)
+					{
+						area *= 0.25f;
+						level++;
+					}
+				}
+
+				const uint32_t texel = sample(mesh, level, u, v);
+				const uint32_t ta = texel >> 24;
+				if (mesh.translucent ? (ta == 0) : (ta < 0x80))
+					continue;
+				r = r * BIT(texel, 16, 8) / 255;
+				g = g * BIT(texel, 8, 8) / 255;
+				b = b * BIT(texel, 0, 8) / 255;
+				a = a * ta / 255;
+			}
+			if (mesh.lit)
+			{
+				const float pos = (x - startx) * z;
+				const auto intensity = [&light, &dlight, z, pos] (int i) { return uint32_t(std::clamp(light[i] * z + dlight[i] * pos, 0.0f, 1.0f) * 256.0f); };
+				const uint32_t specular = intensity(3);
+				r = std::min<uint32_t>((r * intensity(0) + mesh.specular[0] * specular) >> 8, 0xff);
+				g = std::min<uint32_t>((g * intensity(1) + mesh.specular[1] * specular) >> 8, 0xff);
+				b = std::min<uint32_t>((b * intensity(2) + mesh.specular[2] * specular) >> 8, 0xff);
+			}
+
+			if (mesh.translucent)
+			{
+				const rgb_t old = dest[x];
+				r = (r * a + old.r() * (255 - a)) / 255;
+				g = (g * a + old.g() * (255 - a)) / 255;
+				b = (b * a + old.b() * (255 - a)) / 255;
+			}
+			else
+			{
+				depth[x] = ooz;
+			}
+			dest[x] = rgb_t(r, g, b);
+		}
+	}
+
+	bitmap_rgb32 m_bitmap;
+	std::vector<float> m_depth;
+	std::vector<hikaru_mesh> m_meshes;
+	std::vector<triangle> m_tris;
+	std::vector<uint32_t> m_order[8 * 2];
+	band m_bands[BANDS];
+	uint32_t m_abgr1555[0x10000];
+	uint32_t m_abgr4444[0x10000];
+	uint32_t m_level_offset[MAX_LEVEL + 1];
+	osd_work_queue *m_queue;
+};
 
 class hikaru_state : public driver_device
 {
@@ -422,9 +795,13 @@ public:
 		, s_315_6154(*this, "pci1:00.0")
 		, m_mie(*this, "mie")
 		, m_eeprom(*this, "main_eeprom")
+		, m_mie_eeprom(*this, "mie_eeprom")
 		, m_rombd_eeprom(*this, "rombd_eeprom")
 		, m_main_ram(*this, "main_ram")
 		, m_slave_ram(*this, "slave_ram")
+		, m_vram(*this, "vram", 0x800000, ENDIANNESS_LITTLE)
+		, m_texram(*this, "^texram%u", 0U)
+		, m_screen(*this, "screen")
 		, m_arm0(*this, "arm0")
 		, m_aica0(*this, "aica0")
 		, m_aica0_ram(*this, "aica0_ram")
@@ -436,6 +813,10 @@ public:
 
 	void hikaru(machine_config &config);
 	void hikaru_5881(machine_config& config);
+	void hikaru_jpn(machine_config& config);
+
+	ioport_value sgnascar_shifter_r();
+	DECLARE_INPUT_CHANGED_MEMBER(sgnascar_gear_changed);
 
 private:
 	virtual void video_start() override ATTR_COLD;
@@ -462,9 +843,13 @@ private:
 	required_device<sega_315_6154_device> s_315_6154;
 	required_device<mie_device> m_mie;
 	required_device<eeprom_serial_93cxx_device> m_eeprom;
+	required_device<eeprom_serial_93cxx_device> m_mie_eeprom;
 	required_device<x76f100_device> m_rombd_eeprom;
 	required_shared_ptr<uint64_t> m_main_ram;
 	required_shared_ptr<uint64_t> m_slave_ram;
+	memory_share_creator<uint32_t> m_vram;
+	required_shared_ptr_array<uint32_t, 2> m_texram;
+	required_device<screen_device> m_screen;
 
 	required_device<cpu_device> m_arm0;
 	required_device<aica_device> m_aica0;
@@ -501,9 +886,76 @@ private:
 	void main_io_w(uint64_t data);
 	void slave_io_w(uint64_t data);
 
+	// inter-CPU interrupts, 0 = main to slave, 1 = slave to main
+	template <int Which> void ipi_w(int state);
+	template <int Which> TIMER_CALLBACK_MEMBER(ipi_expire);
+	template <int Which> IRQ_CALLBACK_MEMBER(ipi_ack);
+	cpu_device &ipi_target(int which) { return which ? *m_maincpu : *m_slave; }
+	emu_timer *m_ipi_timer[2];
+	uint8_t m_ipi_line[2];
+	uint8_t m_ipi_acked[2];
+
 	void irq_update();
-	//void gpu_irq(int state);
+	void gpu_irq(int state);
 	void szk_irq(int state);
+
+	// Antarctic (3D command processor)
+	uint32_t antarctic_r(offs_t offset);
+	void antarctic_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	void antarctic_raise(int bit);
+	void antarctic_irq_update();
+	TIMER_CALLBACK_MEMBER(antarctic_dma_done);
+	TIMER_CALLBACK_MEMBER(antarctic_cp_done);
+	void antarctic_idma();
+	void antarctic_draw_list();
+
+	struct antarctic_viewport
+	{
+		float px, py;
+		float znear;
+		int32_t cx, cy;
+		int32_t left, top, right, bottom;
+		uint32_t priority;
+		uint32_t ambient;
+	};
+	struct antarctic_light
+	{
+		float dir[3]; // from the surface to the light, in view space
+		float color[3];
+	};
+	enum : uint32_t { MAT_DIFFUSE, MAT_COLOR, MAT_SPECULAR, MAT_AMBIENT_R, MAT_AMBIENT_GB, MAT_FLAGS, MAT_SIZE };
+	static constexpr uint32_t ANTARCTIC_TABLE_SIZE = 0x4000;
+
+	std::unique_ptr<hikaru_renderer> m_renderer;
+	std::unique_ptr<uint16_t []> m_mipmaps[2];
+	uint8_t m_maxlevel[2][64 * 128]; // smallest mipmap loaded for each 16x16 slot
+	antarctic_viewport m_viewport[8];
+	antarctic_light m_lights[0x100];
+	uint16_t m_lightsets[0x100][4];
+	std::unique_ptr<uint32_t []> m_materials; // MAT_SIZE words each
+	std::unique_ptr<uint32_t []> m_texheads;  // format, slot
+
+	// Eurasia (2D)
+	uint32_t eurasia_r(offs_t offset);
+	void eurasia_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	void eurasia_raise(int bit);
+	TIMER_CALLBACK_MEMBER(eurasia_draw_done);
+	uint32_t eurasia_blit_r(offs_t offset);
+	void eurasia_blit_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	void vblank_w(int state);
+	void install_eurasia();
+
+	uint8_t m_gear; // selected gear, 0 = neutral
+
+	uint32_t m_antarctic_regs[0x100 / 4];
+	uint32_t m_eurasia_regs[0x400 / 4];
+	uint32_t m_eurasia_blit_regs[0x10 / 4];
+	uint32_t m_eurasia_status;
+	uint32_t m_eurasia_page; // bit 0/1 - buffer shown by display 0/1
+	uint32_t m_eurasia_flip; // bit 0/1 - display 0/1 flip pending
+	emu_timer *m_antarctic_dma_timer;
+	emu_timer *m_antarctic_cp_timer;
+	emu_timer *m_eurasia_draw_timer;
 
 	uint16_t prot_ram_r(uint32_t addr);
 
@@ -525,18 +977,912 @@ void hikaru_state::machine_start()
 	space_main_sh4 = &m_maincpu->space(AS_PROGRAM);
 	space_slave_sh4 = &m_slave->space(AS_PROGRAM);
 	space_6154 = &m_315_6154->space(sega_315_6154_device::AS_PCI_MEMORY);
+	machine().save().register_postload(save_prepost_delegate(FUNC(hikaru_state::install_eurasia), this));
+
+	m_renderer = std::make_unique<hikaru_renderer>();
+	for (int i = 0; i < 2; i++)
+		m_mipmaps[i] = make_unique_clear<uint16_t []>(hikaru_renderer::MIPS_SIZE);
+	std::fill_n(&m_maxlevel[0][0], sizeof(m_maxlevel), 0);
+	m_materials = make_unique_clear<uint32_t []>(ANTARCTIC_TABLE_SIZE * MAT_SIZE);
+	std::fill(std::begin(m_lights), std::end(m_lights), antarctic_light{ });
+	std::fill_n(&m_lightsets[0][0], 0x100 * 4, 0xffff);
+	m_texheads = make_unique_clear<uint32_t []>(ANTARCTIC_TABLE_SIZE * 2);
+	std::fill(std::begin(m_viewport), std::end(m_viewport), antarctic_viewport{ });
+	m_antarctic_dma_timer = timer_alloc(FUNC(hikaru_state::antarctic_dma_done), this);
+	m_antarctic_cp_timer = timer_alloc(FUNC(hikaru_state::antarctic_cp_done), this);
+	m_eurasia_draw_timer = timer_alloc(FUNC(hikaru_state::eurasia_draw_done), this);
+
+	m_ipi_timer[0] = timer_alloc(FUNC(hikaru_state::ipi_expire<0>), this);
+	m_ipi_timer[1] = timer_alloc(FUNC(hikaru_state::ipi_expire<1>), this);
+	m_ipi_line[0] = m_ipi_line[1] = 1;
+	m_ipi_acked[0] = m_ipi_acked[1] = 0;
+
+	m_irq_pending = 0;
+	m_irq_mask = 0;
+
+	save_item(NAME(m_ipi_line));
+	save_item(NAME(m_ipi_acked));
+
+	m_gear = 4; // races have a rolling start
+	save_item(NAME(m_gear));
+
+	save_item(NAME(m_antarctic_regs));
+	save_item(STRUCT_MEMBER(m_viewport, px));
+	save_item(STRUCT_MEMBER(m_viewport, py));
+	save_item(STRUCT_MEMBER(m_viewport, znear));
+	save_item(STRUCT_MEMBER(m_viewport, cx));
+	save_item(STRUCT_MEMBER(m_viewport, cy));
+	save_item(STRUCT_MEMBER(m_viewport, left));
+	save_item(STRUCT_MEMBER(m_viewport, top));
+	save_item(STRUCT_MEMBER(m_viewport, right));
+	save_item(STRUCT_MEMBER(m_viewport, bottom));
+	save_item(STRUCT_MEMBER(m_viewport, priority));
+	save_item(STRUCT_MEMBER(m_viewport, ambient));
+	save_item(STRUCT_MEMBER(m_lights, dir));
+	save_item(STRUCT_MEMBER(m_lights, color));
+	save_item(NAME(m_lightsets));
+	save_pointer(NAME(m_mipmaps[0]), hikaru_renderer::MIPS_SIZE);
+	save_pointer(NAME(m_mipmaps[1]), hikaru_renderer::MIPS_SIZE);
+	save_item(NAME(m_maxlevel));
+	save_pointer(NAME(m_materials), ANTARCTIC_TABLE_SIZE * MAT_SIZE);
+	save_pointer(NAME(m_texheads), ANTARCTIC_TABLE_SIZE * 2);
+	save_item(NAME(m_eurasia_regs));
+	save_item(NAME(m_eurasia_blit_regs));
+	save_item(NAME(m_eurasia_status));
+	save_item(NAME(m_eurasia_page));
+	save_item(NAME(m_eurasia_flip));
+	save_item(NAME(m_irq_pending));
+	save_item(NAME(m_irq_mask));
+}
+
+ioport_value hikaru_state::sgnascar_shifter_r()
+{
+	// up, down, left, right
+	static constexpr uint8_t positions[5] = { 0x0, 0xa, 0x6, 0x8, 0x4 };
+	return positions[m_gear];
+}
+
+INPUT_CHANGED_MEMBER(hikaru_state::sgnascar_gear_changed)
+{
+	if (newval)
+		m_gear = param;
+}
+
+void hikaru_state::install_eurasia()
+{
+	// TODO: Eurasia should be a PCI device, boot ROM never programs its BARs
+	space_6154->install_readwrite_handler(0xf2000000, 0xf20003ff, read32sm_delegate(*this, FUNC(hikaru_state::eurasia_r)), write32s_delegate(*this, FUNC(hikaru_state::eurasia_w)));
+	space_6154->install_readwrite_handler(0xf2040000, 0xf204000f, read32sm_delegate(*this, FUNC(hikaru_state::eurasia_blit_r)), write32s_delegate(*this, FUNC(hikaru_state::eurasia_blit_w)));
+	space_6154->install_ram(0xf3000000, 0xf37fffff, m_vram.target());
 }
 
 void hikaru_state::machine_reset()
 {
+	install_eurasia();
+
 	m_arm0rst = 1;
 	m_arm1rst = 1;
 	m_arm0->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);
 	m_arm1->set_input_line(INPUT_LINE_RESET, ASSERT_LINE);
+
+	std::fill(std::begin(m_antarctic_regs), std::end(m_antarctic_regs), 0);
+	std::fill(std::begin(m_eurasia_regs), std::end(m_eurasia_regs), 0);
+	std::fill(std::begin(m_eurasia_blit_regs), std::end(m_eurasia_blit_regs), 0);
+	m_antarctic_regs[0x84 / 4] = 0xff;
+	m_eurasia_status = 0;
+	m_eurasia_page = 0;
+	m_eurasia_flip = 0;
+	m_antarctic_dma_timer->adjust(attotime::never);
+	m_antarctic_cp_timer->adjust(attotime::never);
+	m_eurasia_draw_timer->adjust(attotime::never);
+}
+
+/*
+    Antarctic ASIC, 3D command processor. See antarctic_draw_list() for the display list format.
+
+    0c  indirect DMA table address
+    10  indirect DMA table entries count
+    14  bit 0: indirect DMA start/busy, cleared by software from the interrupt handler
+    58  3 = start command list processing
+    84  interrupt mask, 1 = disabled
+    88  interrupt status, write 0 to clear
+         0 - indirect DMA done
+         1 - vblank
+         2 - command list done
+         7 - Eurasia interrupt
+    2000 bit 0: ? tested along with Eurasia register 24, software goes on to the next frame if set
+*/
+void hikaru_state::antarctic_irq_update()
+{
+	gpu_irq((m_antarctic_regs[0x88 / 4] & ~m_antarctic_regs[0x84 / 4] & 0xff) ? 1 : 0);
+}
+
+void hikaru_state::antarctic_raise(int bit)
+{
+	m_antarctic_regs[0x88 / 4] |= 1 << bit;
+	antarctic_irq_update();
+}
+
+TIMER_CALLBACK_MEMBER(hikaru_state::antarctic_dma_done)
+{
+	antarctic_raise(0);
+}
+
+TIMER_CALLBACK_MEMBER(hikaru_state::antarctic_cp_done)
+{
+	antarctic_raise(2);
+}
+
+// copy the textures listed in the indirect DMA table to the texture banks
+void hikaru_state::antarctic_idma()
+{
+	m_renderer->wait();
+
+	uint32_t entry = m_antarctic_regs[0x0c / 4];
+	const uint32_t count = std::min<uint32_t>(m_antarctic_regs[0x10 / 4], 0x1000);
+
+	for (uint32_t i = 0; i < count; i++, entry += 0x10)
+	{
+		const uint32_t src = space_6154->read_dword(entry);
+		const uint32_t size = space_6154->read_dword(entry + 4);
+		const uint32_t dest = space_6154->read_dword(entry + 8);
+		const uint32_t bank = space_6154->read_dword(entry + 12) & 1;
+		const uint32_t width = 16 << BIT(dest, 16, 3);
+		const uint32_t height = 16 << BIT(dest, 19, 3);
+		const uint32_t slotx = dest & 0xff;
+		const uint32_t sloty = BIT(dest, 8, 8);
+
+		if (slotx < 0x80 || sloty < 0xc0 || size < width * height * 2)
+		{
+			logerror("IDMA: unhandled entry %08X %08X %08X %d\n", src, size, dest, bank);
+			continue;
+		}
+
+		for (uint32_t y = 0; y < height; y++)
+		{
+			const uint32_t line = (((sloty - 0xc0) * 16 + y) & 0x3ff) * 1024;
+			for (uint32_t x = 0; x < width / 2; x++)
+				m_texram[bank][line + (((slotx - 0x80) * 8 + x) & 0x3ff)] = space_6154->read_dword(src + (y * width + x * 2) * 2);
+		}
+
+		// smaller mipmaps follow. TODO: they must be somewhere in the texture banks, keep them aside
+		uint32_t offset = width * height;
+		uint32_t level = 1;
+		for ( ; level <= hikaru_renderer::MAX_LEVEL; level++)
+		{
+			const uint32_t w = width >> level;
+			const uint32_t h = height >> level;
+			if (!w || !h || (offset + w * h) * 2 > size)
+				break;
+
+			uint16_t *const dst = &m_mipmaps[bank][hikaru_renderer::level_offset(level)];
+			for (uint32_t y = 0; y < h; y++)
+			{
+				const uint32_t line = (((((sloty - 0xc0) * 16) >> level) + y) & (0x3ff >> level)) << (11 - level);
+				for (uint32_t x = 0; x < w; x++, offset++)
+					dst[line + ((((slotx - 0x80) * 16 >> level) + x) & (0x7ff >> level))] = space_6154->read_word(src + (offset ^ 1) * 2);
+			}
+		}
+		for (uint32_t y = 0; y < height / 16; y++)
+			for (uint32_t x = 0; x < width / 16; x++)
+				m_maxlevel[bank][((sloty - 0xc0 + y) & 0x3f) * 128 + ((slotx - 0x80 + x) & 0x7f)] = level - 1;
+	}
+}
+
+/*
+    Display list interpreter. The low bits of the first word are the opcode, bits 4-5 its length
+    (1, 2, 4 or 8 words). Addresses are bus addresses divided by 4.
+
+    x004/x003   store/select viewport       x084/x083   store/select material
+    x0C4/x0C3   store/select texture        161         matrix row (3 = translation)
+    561, 005    bounding sphere             095         level of detail fade distances
+    012/052     jump/call                   082         return
+    303/D03     opaque/translucent mesh     901         exponent of fixed point vertices
+    091-691     material colors             881         material flags (bits 16-17 lit, 19 textured)
+    051, 961    light color, direction      104         store light
+    064         store set of 4 lights       043         select set, bits 24-27 disable lights
+    12C-12F     fixed point vertex          1AC-1BF     vertex with texture coordinates and normal
+    158-15B     texture coordinates of the last vertex
+    0E8-0EB     texture coordinates of the triangle
+
+    Material and texture indices are relative to the last selected one when bit 12 is set.
+    Vertices with bits 9-11 set complete a triangle, bit 1 keeps the first vertex (fan).
+*/
+void hikaru_state::antarctic_draw_list()
+{
+	using vertex_t = hikaru_renderer::vertex_t;
+	struct vtx
+	{
+		float x, y, z, u, v;
+		float light[4]; // R, G, B, specular
+	};
+
+	const auto fl = [] (uint32_t data) { return u2f(data); };
+
+	uint32_t pagebase = 1;
+	const uint32_t *page = nullptr;
+	uint32_t flip = 0;
+	const auto fetch = [this, &pagebase, &page, &flip] (uint32_t addr) -> uint32_t
+	{
+		if ((addr & ~0xffff) != pagebase)
+		{
+			pagebase = addr & ~0xffff;
+			flip = BIT(pagebase, 27) ? 0 : NATIVE_ENDIAN_VALUE_LE_BE(0, 1);
+			// work RAM of both CPUs is accessed directly for speed, 64-bit shares are in host order
+			if ((pagebase & 0xfe000000) == 0x40000000)
+				page = reinterpret_cast<const uint32_t *>(m_slave_ram.target()) + ((pagebase & 0x1ffffff) >> 2);
+			else if ((pagebase & 0xfe000000) == 0x70000000)
+				page = reinterpret_cast<const uint32_t *>(m_main_ram.target()) + ((pagebase & 0x1ffffff) >> 2);
+			else
+				page = reinterpret_cast<const uint32_t *>(space_6154->get_read_ptr(pagebase));
+		}
+		return page ? page[((addr & 0xffff) >> 2) ^ flip] : space_6154->read_dword(addr);
+	};
+
+	antarctic_viewport curvp{ };
+	int vp = 0;
+	float matrix[4][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 0, 0, 0 } };
+	vtx tri[3] = { };
+	float exponent = 1.0f, spherez = 0.0f, distance = 0.0f, radius = 0.0f;
+	uint32_t lodfar = 0, lodnear = 0;
+	uint32_t matbase = 0, mat = 0, texbase = 0, tex = 0;
+	uint32_t curmat[MAT_SIZE] = { 0xffffff, 0xffffff };
+	uint32_t curformat = 0, curslot = 0;
+	antarctic_light curlight{ };
+	uint32_t lightset = 0, lightmask = 0;
+	uint32_t meshmode = 0xff000303;
+	bool dirty = true;
+	uint32_t stack[32];
+	unsigned sp = 0;
+	unsigned zeros = 0;
+
+	const auto transform = [&matrix] (float x, float y, float z, float *out)
+	{
+		for (int i = 0; i < 3; i++)
+			out[i] = x * matrix[0][i] + y * matrix[1][i] + z * matrix[2][i] + matrix[3][i];
+	};
+
+	// per-vertex lighting
+	const auto shade = [&] (float nx, float ny, float nz, float *out)
+	{
+		const uint32_t *const m = &m_materials[mat * MAT_SIZE];
+		std::fill_n(out, 4, 0.0f);
+		if (!BIT(m[MAT_FLAGS], 16, 2))
+			return;
+
+		float n[3];
+		for (int i = 0; i < 3; i++)
+			n[i] = nx * matrix[0][i] + ny * matrix[1][i] + nz * matrix[2][i];
+		const float length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+		if (length > 0.0f)
+		{
+			for (float &c : n)
+				c /= length;
+		}
+
+		float diffuse[3] = { 0.0f, 0.0f, 0.0f };
+		for (int i = 0; i < 4; i++)
+		{
+			const uint32_t index = m_lightsets[lightset][i];
+			if (BIT(lightmask, i) || index >= std::size(m_lights))
+				continue;
+			const antarctic_light &light = m_lights[index];
+			const float dot = n[0] * light.dir[0] + n[1] * light.dir[1] + n[2] * light.dir[2];
+			if (dot <= 0.0f)
+				continue;
+			for (int c = 0; c < 3; c++)
+				diffuse[c] += dot * light.color[c];
+
+			if (m[MAT_SPECULAR] & 0xffffff)
+			{
+				// TODO: exponent is a guess, viewer is assumed to be far away on the z axis
+				const float hx = light.dir[0], hy = light.dir[1], hz = light.dir[2] + 1.0f;
+				const float hlen = std::sqrt(hx * hx + hy * hy + hz * hz);
+				const float ndoth = (hlen > 0.0f) ? (n[0] * hx + n[1] * hy + n[2] * hz) / hlen : 0.0f;
+				if (ndoth > 0.0f)
+					out[3] += light.color[0] * std::pow(ndoth, float(m[MAT_SPECULAR] >> 24));
+			}
+		}
+
+		const uint32_t ambient[3] = { BIT(m[MAT_AMBIENT_R], 16, 10), BIT(m[MAT_AMBIENT_GB], 0, 10), BIT(m[MAT_AMBIENT_GB], 16, 10) };
+		for (int c = 0; c < 3; c++)
+		{
+			const float level = (ambient[c] / 255.0f) * (BIT(m_viewport[vp].ambient, c * 8, 8) / 255.0f);
+			out[c] = std::min(level * BIT(m[MAT_COLOR], c * 8, 8) / 255.0f + diffuse[c] * BIT(m[MAT_DIFFUSE], c * 8, 8) / 255.0f, 1.0f);
+		}
+		out[3] = std::min(out[3], 1.0f);
+	};
+
+	const auto emit = [&] ()
+	{
+		const antarctic_viewport &view = m_viewport[vp];
+		if (dirty)
+		{
+			hikaru_mesh mesh{ };
+			const uint32_t *const material = &m_materials[mat * MAT_SIZE];
+			mesh.lit = BIT(material[MAT_FLAGS], 16, 2) != 0;
+			// unlit: the game sets bit 18 and uses the first color, its test mode uses the second one with the first set to black
+			const uint32_t color = mesh.lit ? 0xffffff : material[BIT(material[MAT_FLAGS], 18) ? MAT_DIFFUSE : MAT_COLOR];
+			for (int i = 0; i < 3; i++)
+				mesh.specular[i] = material[MAT_SPECULAR] >> (i * 8);
+			const uint32_t format = m_texheads[tex * 2];
+			const uint32_t slot = m_texheads[tex * 2 + 1];
+			const int slotx = int(BIT(slot, 16, 8)) - 0x80;
+			const int sloty = int(BIT(slot, 24, 8)) - 0xc0;
+			if (BIT(material[MAT_FLAGS], 19) && slotx >= 0 && sloty >= 0)
+				mesh.tex = reinterpret_cast<const uint16_t *>(m_texram[BIT(slot, 12)].target());
+			mesh.basex = slotx * 16;
+			mesh.basey = sloty * 16;
+			mesh.umask = (16 << BIT(format, 16, 3)) - 1;
+			mesh.vmask = (16 << BIT(format, 19, 3)) - 1;
+			mesh.format = BIT(format, 26, 2);
+			if (mesh.tex && mesh.format != 2)
+			{
+				mesh.mips = m_mipmaps[BIT(slot, 12)].get();
+				mesh.maxlevel = m_maxlevel[BIT(slot, 12)][sloty * 128 + slotx];
+				while (mesh.maxlevel && !(std::min(mesh.umask, mesh.vmask) >> mesh.maxlevel))
+					mesh.maxlevel--;
+			}
+			if (mesh.format == 2)
+			{
+				mesh.umask = mesh.umask * 2 + 1;
+				mesh.vmask = mesh.vmask * 2 + 1;
+			}
+			mesh.translucent = (meshmode & 0xc00) == 0xc00;
+			mesh.alpha = meshmode >> 24;
+			mesh.color[0] = color;
+			mesh.color[1] = color >> 8;
+			mesh.color[2] = color >> 16;
+			mesh.priority = view.priority;
+			mesh.clip.set(view.left, view.right - 1, view.top, view.bottom - 1);
+			mesh.clip &= rectangle(0, hikaru_renderer::WIDTH - 1, 0, hikaru_renderer::HEIGHT - 1);
+			m_renderer->add_mesh(mesh);
+			dirty = false;
+		}
+
+		// clip against the near plane, the view direction is -z
+		const float znear = std::max(view.znear, 0.01f);
+		vertex_t out[4];
+		int count = 0;
+		const auto project = [&view, &out, &count] (const vtx &v)
+		{
+			const float ooz = -1.0f / v.z;
+			out[count].x = view.cx + view.px * v.x * ooz;
+			out[count].y = view.cy - view.py * v.y * ooz;
+			out[count].p[0] = ooz;
+			out[count].p[1] = v.u * ooz;
+			out[count].p[2] = v.v * ooz;
+			for (int i = 0; i < 4; i++)
+				out[count].p[3 + i] = v.light[i] * ooz;
+			count++;
+		};
+		for (int i = 0; i < 3; i++)
+		{
+			const vtx &a = tri[i];
+			const vtx &b = tri[(i + 1) % 3];
+			const bool ina = -a.z >= znear;
+			const bool inb = -b.z >= znear;
+			if (ina)
+				project(a);
+			if (ina != inb)
+			{
+				const float t = (-znear - a.z) / (b.z - a.z);
+				vtx mid{ a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, -znear, a.u + (b.u - a.u) * t, a.v + (b.v - a.v) * t };
+				for (int j = 0; j < 4; j++)
+					mid.light[j] = a.light[j] + (b.light[j] - a.light[j]) * t;
+				project(mid);
+			}
+		}
+		for (int i = 2; i < count; i++)
+		{
+			const auto [minx, maxx] = std::minmax({ out[0].x, out[i - 1].x, out[i].x });
+			const auto [miny, maxy] = std::minmax({ out[0].y, out[i - 1].y, out[i].y });
+			if (maxx >= view.left && minx < view.right && maxy >= view.top && miny < view.bottom)
+				m_renderer->add_triangle(out[0], out[i - 1], out[i]);
+		}
+	};
+
+	m_renderer->begin();
+
+	uint32_t pc = 0x48000100;
+	for (unsigned executed = 0; executed < 1000000; executed++)
+	{
+		uint32_t w[8];
+		w[0] = fetch(pc);
+		const unsigned length = 1 << BIT(w[0], 4, 2);
+		for (unsigned i = 1; i < length; i++)
+			w[i] = fetch(pc + i * 4);
+		uint32_t next = pc + length * 4;
+
+		// unused parts of the list are filled with zeros, the end is not marked by the game
+		if (w[0])
+			zeros = 0;
+		else if (++zeros > 64)
+			break;
+
+		const uint32_t imm = w[0] >> 16;
+		const uint32_t cond = BIT(w[0], 12, 4);
+		const uint32_t op = w[0] & 0xfff;
+
+		switch (op & 0x1ff)
+		{
+		case 0x012: // jump
+		case 0x052: // call
+			{
+				bool taken = false;
+				switch (cond)
+				{
+				case 0x0: taken = true; break;
+				case 0x1: taken = distance > imm; break;
+				case 0x6: taken = distance > lodfar; break;
+				case 0x7: taken = distance < lodnear; break;
+				case 0x8: taken = spherez - radius <= 0.0f; break; // bounding sphere visible
+				case 0xd: taken = distance < imm; break;
+				default: logerror("Antarctic: unknown condition %08X at %08X\n", w[0], pc); break;
+				}
+				if (taken)
+				{
+					if (BIT(op, 6))
+					{
+						if (sp == std::size(stack))
+						{
+							logerror("Antarctic: stack overflow at %08X\n", pc);
+							next = 0;
+							break;
+						}
+						stack[sp++] = next;
+					}
+					next = BIT(op, 11) ? (pc + (w[1] << 2)) : (w[1] << 2);
+				}
+			}
+			break;
+
+		case 0x082: // return
+			if (cond == 0 || (cond == 4 && spherez - radius > 0.0f))
+				next = sp ? stack[--sp] : 0;
+			break;
+
+		case 0x1c2: // end
+			next = 0;
+			break;
+
+		case 0x095:
+			lodfar = w[1] >> 16;
+			lodnear = w[1] & 0xffff;
+			break;
+
+		case 0x021:
+			switch (op)
+			{
+			case 0x021:
+				curvp.px = fl(w[1]);
+				curvp.py = fl(w[2]);
+				break;
+			case 0x221:
+				curvp.cx = int16_t(w[1]);
+				curvp.cy = int16_t(w[1] >> 16);
+				curvp.left = int16_t(w[2]);
+				curvp.top = int16_t(w[2] >> 16);
+				curvp.right = int16_t(w[3]);
+				curvp.bottom = int16_t(w[3] >> 16);
+				break;
+			case 0x421:
+				curvp.znear = fl(w[1]);
+				curvp.priority = w[3] >> 29;
+				break;
+			case 0x621:
+				curvp.ambient = w[1];
+				break;
+			}
+			break;
+
+		case 0x004:
+			if (op == 0x004)
+				m_viewport[imm & 7] = curvp;
+			break;
+
+		case 0x003:
+			if (op == 0x003 && cond == 0)
+			{
+				vp = imm & 7;
+				dirty = true;
+			}
+			break;
+
+		case 0x161:
+			if (op == 0x161)
+			{
+				for (int i = 0; i < 3; i++)
+					matrix[imm & 3][i] = fl(w[1 + i]);
+			}
+			else if (op == 0x961)
+			{
+				// TODO: bit 15 clear = position instead of direction, with attenuation from command 261
+				float length = 0.0f;
+				for (int i = 0; i < 3; i++)
+				{
+					curlight.dir[i] = fl(w[1 + i]);
+					length += curlight.dir[i] * curlight.dir[i];
+				}
+				if (length > 0.0f)
+				{
+					for (float &c : curlight.dir)
+						c /= std::sqrt(length);
+				}
+			}
+			else if (op == 0x561)
+			{
+				float center[3];
+				transform(fl(w[1]), fl(w[2]), fl(w[3]), center);
+				spherez = center[2];
+				distance = std::sqrt(center[0] * center[0] + center[1] * center[1] + center[2] * center[2]);
+			}
+			break;
+
+		case 0x005:
+			radius = fl(w[0] & 0xffff0000);
+			break;
+
+		case 0x091:
+			switch (op)
+			{
+			case 0x091: curmat[MAT_DIFFUSE] = w[1]; break;
+			case 0x291: curmat[MAT_COLOR] = w[1]; break;
+			case 0x491: curmat[MAT_SPECULAR] = w[1]; break;
+			case 0x691: curmat[MAT_AMBIENT_R] = w[0]; curmat[MAT_AMBIENT_GB] = w[1]; break;
+			}
+			break;
+
+		case 0x081:
+			if (op == 0x881)
+				curmat[MAT_FLAGS] = w[0];
+			break;
+
+		case 0x051:
+			if (op == 0x051)
+			{
+				for (int i = 0; i < 3; i++)
+					curlight.color[i] = BIT(w[1], i * 10, 10) / 255.0f;
+			}
+			break;
+
+		case 0x104:
+			if (op == 0x104)
+				m_lights[imm & 0xff] = curlight;
+			break;
+
+		case 0x064:
+			if (op == 0x064)
+			{
+				uint16_t *const set = m_lightsets[imm & 0xff];
+				set[0] = w[1];
+				set[1] = w[1] >> 16;
+				set[2] = w[2];
+				set[3] = w[2] >> 16;
+			}
+			break;
+
+		case 0x043:
+			if (BIT(cond, 0))
+			{
+				lightset = imm & 0xff;
+				lightmask = BIT(imm, 8, 4);
+			}
+			break;
+
+		case 0x084:
+			{
+				const uint32_t index = ((BIT(cond, 0) ? matbase : 0) + imm) % ANTARCTIC_TABLE_SIZE;
+				std::copy_n(curmat, uint32_t(MAT_SIZE), &m_materials[index * MAT_SIZE]);
+				dirty = true;
+			}
+			break;
+
+		case 0x083:
+			if (!BIT(cond, 0))
+				matbase = imm;
+			mat = (BIT(cond, 0) ? matbase + imm : imm) % ANTARCTIC_TABLE_SIZE;
+			dirty = true;
+			break;
+
+		case 0x0c1:
+			if (op == 0x2c1)
+				curformat = w[0];
+			else if (op == 0x4c1)
+				curslot = w[0];
+			break;
+
+		case 0x0c4:
+			{
+				const uint32_t index = ((BIT(cond, 0) ? texbase : 0) + imm) % ANTARCTIC_TABLE_SIZE;
+				m_texheads[index * 2] = curformat;
+				m_texheads[index * 2 + 1] = curslot;
+				dirty = true;
+			}
+			break;
+
+		case 0x0c3:
+			if (!BIT(cond, 0))
+				texbase = imm;
+			tex = (BIT(cond, 0) ? texbase + imm : imm) % ANTARCTIC_TABLE_SIZE;
+			dirty = true;
+			break;
+
+		case 0x103:
+			meshmode = w[0];
+			dirty = true;
+			break;
+
+		case 0x101:
+			if (op == 0x901) // exponent of the fixed point vertices
+				exponent = std::ldexp(1.0f, int(imm & 0xff) - 127 - 30);
+			break;
+
+		case 0x12c: case 0x12d: case 0x12e: case 0x12f:
+		case 0x1ac: case 0x1ad: case 0x1ae: case 0x1af:
+		case 0x1b8: case 0x1b9: case 0x1ba: case 0x1bb:
+		case 0x1bc: case 0x1bd: case 0x1be: case 0x1bf:
+			{
+				float pos[3];
+				if (BIT(op, 7)) // floating point
+					transform(fl(w[1]), fl(w[2]), fl(w[3]), pos);
+				else
+					transform(int32_t(w[1] & ~0x3ff) * exponent, int32_t(w[2] & ~0x3ff) * exponent, int32_t(w[3] & ~0x3ff) * exponent, pos);
+
+				if (!BIT(op, 1))
+					tri[0] = tri[1];
+				tri[1] = tri[2];
+				tri[2] = vtx{ pos[0], pos[1], pos[2], 0.0f, 0.0f };
+				if (length == 8)
+				{
+					shade(fl(w[5]), fl(w[6]), fl(w[7]), tri[2].light);
+				}
+				else if (!BIT(op, 7))
+				{
+					// the low bits hold the normal
+					const auto normal = [] (uint32_t data) { return float(util::sext(data, 10)); };
+					shade(normal(w[1]), normal(w[2]), normal(w[3]), tri[2].light);
+				}
+				if (length == 8)
+				{
+					tri[2].u = int16_t(w[4]) / 16.0f;
+					tri[2].v = int16_t(w[4] >> 16) / 16.0f;
+				}
+				if ((op & 0xe00) == 0xe00)
+					emit();
+			}
+			break;
+
+		case 0x0e8: case 0x0e9: case 0x0ea: case 0x0eb: // all three texture coordinates, last vertex first
+			for (int i = 0; i < 3; i++)
+			{
+				tri[2 - i].u = int16_t(w[1 + i]) / 16.0f;
+				tri[2 - i].v = int16_t(w[1 + i] >> 16) / 16.0f;
+			}
+			if ((op & 0xe00) == 0xe00)
+				emit();
+			break;
+
+		case 0x158: case 0x159: case 0x15a: case 0x15b:
+			tri[2].u = int16_t(w[1]) / 16.0f;
+			tri[2].v = int16_t(w[1] >> 16) / 16.0f;
+			if ((op & 0xe00) == 0xe00)
+				emit();
+			break;
+		}
+
+		if (!next)
+			break;
+		pc = next;
+	}
+
+	m_renderer->finish();
+}
+
+uint32_t hikaru_state::antarctic_r(offs_t offset)
+{
+	return m_antarctic_regs[offset];
+}
+
+void hikaru_state::antarctic_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	if (offset == 0x88 / 4)
+	{
+		m_antarctic_regs[offset] &= data | ~mem_mask;
+		antarctic_irq_update();
+		return;
+	}
+
+	COMBINE_DATA(&m_antarctic_regs[offset]);
+	switch (offset)
+	{
+	case 0x14 / 4:
+		if (BIT(data, 0))
+		{
+			antarctic_idma();
+			m_antarctic_dma_timer->adjust(attotime::from_usec(100));
+		}
+		break;
+	case 0x58 / 4:
+		if ((data & 3) == 3)
+		{
+			antarctic_draw_list();
+			m_antarctic_cp_timer->adjust(attotime::from_usec(1000));
+		}
+		break;
+	case 0x84 / 4:
+		antarctic_irq_update();
+		break;
+	}
+}
+
+/*
+    Eurasia ASIC, 2D
+
+    00-04    display 0/1 flip request
+    08-14    interrupt 0-3 acknowledge
+    18       interrupt status: 1 - vblank, 2 - drawing done
+    1c       bits 23/24: buffer in use by display 0/1 (guess)
+    24       bit 0: start/busy
+    c4       interrupt enable
+    100      display enable
+    180/200  display 0/1 layers: start/end address pairs in 64-bit units (512 per line), two buffers for each of two layers
+    1b4/234  display 0/1 layers enable
+
+    BAR1 (blitter), addresses are in 16-bit pixels, 2048 per line, first pixel is in the upper half of 32-bit word
+    0        source
+    4        destination
+    8        height (bits 16-31), width (bits 0-15)
+    c        bit 0: start
+
+    TODO:
+    - registers 1b0, 1b8 and 1bc (format, priority, buffer select?), only the first buffer of each layer is shown
+    - display 1
+*/
+void hikaru_state::eurasia_raise(int bit)
+{
+	m_eurasia_status |= 1 << bit;
+	if (BIT(m_eurasia_regs[0xc4 / 4], bit))
+		antarctic_raise(7);
+}
+
+TIMER_CALLBACK_MEMBER(hikaru_state::eurasia_draw_done)
+{
+	m_eurasia_regs[0x24 / 4] &= ~1;
+	eurasia_raise(2);
+}
+
+void hikaru_state::vblank_w(int state)
+{
+	if (state)
+	{
+		m_eurasia_page ^= m_eurasia_flip;
+		m_eurasia_flip = 0;
+		eurasia_raise(1);
+		antarctic_raise(1);
+	}
+}
+
+uint32_t hikaru_state::eurasia_r(offs_t offset)
+{
+	switch (offset)
+	{
+	case 0x18 / 4:
+		return m_eurasia_status;
+	case 0x1c / 4:
+		return m_eurasia_page << 23;
+	}
+	return m_eurasia_regs[offset];
+}
+
+void hikaru_state::eurasia_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	if (offset >= 0x80 / 4 && ((m_eurasia_regs[offset] ^ data) & mem_mask))
+		LOGMASKED(LOG_2D, "%s: Eurasia reg %03x = %08x\n", machine().describe_context(), offset * 4, data);
+
+	COMBINE_DATA(&m_eurasia_regs[offset]);
+	switch (offset)
+	{
+	case 0x00 / 4:
+	case 0x04 / 4:
+		if (BIT(data, 0))
+			m_eurasia_flip |= 1 << offset;
+		break;
+	case 0x08 / 4:
+	case 0x0c / 4:
+	case 0x10 / 4:
+	case 0x14 / 4:
+		if (BIT(data, 0))
+			m_eurasia_status &= ~(1 << (offset - 0x08 / 4));
+		break;
+	case 0x24 / 4:
+		if (BIT(data, 0))
+			m_eurasia_draw_timer->adjust(attotime::from_usec(1000));
+		break;
+	}
+}
+
+uint32_t hikaru_state::eurasia_blit_r(offs_t offset)
+{
+	return m_eurasia_blit_regs[offset];
+}
+
+void hikaru_state::eurasia_blit_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	LOGMASKED(LOG_2D, "%s: Eurasia blitter %x = %08x\n", machine().describe_context(), offset * 4, data);
+	COMBINE_DATA(&m_eurasia_blit_regs[offset]);
+
+	if (offset == 0x0c / 4 && BIT(data, 0))
+	{
+		const uint32_t src = m_eurasia_blit_regs[0];
+		const uint32_t dst = m_eurasia_blit_regs[1];
+		const uint32_t width = m_eurasia_blit_regs[2] & 0xffff;
+		const uint32_t height = m_eurasia_blit_regs[2] >> 16;
+		const uint32_t mask = m_vram.length() * 2 - 1;
+
+		for (uint32_t y = 0; y < height; y++)
+			for (uint32_t x = 0; x < width; x++)
+			{
+				const uint32_t s = (src + y * 2048 + x) & mask;
+				const uint32_t d = (dst + y * 2048 + x) & mask;
+				const uint32_t pix = (m_vram[s >> 1] >> (BIT(~s, 0) * 16)) & 0xffff;
+				const int shift = BIT(~d, 0) * 16;
+				m_vram[d >> 1] = (m_vram[d >> 1] & ~(0xffffU << shift)) | (pix << shift);
+			}
+
+		m_eurasia_blit_regs[0x0c / 4] &= ~1;
+	}
 }
 
 uint32_t hikaru_state::screen_update_hikaru(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
+	bitmap.fill(rgb_t::black(), cliprect);
+
+	if (!BIT(m_eurasia_regs[0x100 / 4], 0))
+		return 0;
+
+	// TODO: the 3D picture is really written to the VRAM, layer 0 shows it
+	const rectangle &visarea = screen.visible_area();
+	m_renderer->wait();
+	copybitmap(bitmap, m_renderer->bitmap(), 0, 0, visarea.left(), visarea.top(), cliprect);
+
+	const uint32_t *const vram = m_vram.target();
+	const uint32_t mask = m_vram.length() - 1;
+
+	for (int layer = 0; layer < 2; layer++)
+	{
+		if (!BIT(m_eurasia_regs[0x1b4 / 4], layer))
+			continue;
+
+		const uint32_t start = m_eurasia_regs[(0x180 + layer * 0x10) / 4];
+		const uint32_t end = m_eurasia_regs[(0x184 + layer * 0x10) / 4];
+		const int width = int(end & 0x1ff) - int(start & 0x1ff) + 1;
+		const bool direct = width * 2 >= visarea.width(); // one 32-bit pixel or two 16-bit pixels
+
+		for (int y = cliprect.top(); y <= cliprect.bottom(); y++)
+		{
+			const uint32_t line = start * 2 + (y - visarea.top()) * 1024;
+			uint32_t *const dest = &bitmap.pix(y);
+
+			for (int x = cliprect.left(); x <= cliprect.right(); x++)
+			{
+				const int sx = x - visarea.left();
+				if (direct)
+				{
+					const uint32_t pix = vram[(line + sx) & mask];
+					if (pix >> 24)
+						dest[x] = pix | 0xff000000;
+				}
+				else
+				{
+					const uint16_t pix = vram[(line + (sx >> 1)) & mask] >> (BIT(~sx, 0) * 16);
+					if (BIT(pix, 15))
+						dest[x] = rgb_t(pal5bit(pix >> 10), pal5bit(pix >> 5), pal5bit(pix));
+				}
+			}
+		}
+	}
+
 	return 0;
 }
 
@@ -661,7 +2007,7 @@ uint64_t hikaru_state::main_io_r()
 
 void hikaru_state::main_io_w(uint64_t data)
 {
-	m_slave->set_input_line(SH4_IRL3, BIT(data, 0) ? CLEAR_LINE : ASSERT_LINE);
+	ipi_w<0>(BIT(data, 0));
 
 	m_eeprom->di_write(BIT(data,2));
 	m_eeprom->cs_write(BIT(data, 4));
@@ -680,7 +2026,49 @@ uint64_t hikaru_state::slave_io_r()
 
 void hikaru_state::slave_io_w(uint64_t data)
 {
-	m_maincpu->set_input_line(SH4_IRL3, BIT(data, 0) ? CLEAR_LINE : ASSERT_LINE);
+	ipi_w<1>(BIT(data, 0));
+}
+
+// The software pulses the IRL3 line of the other SH-4 for a few cycles only, much less than the CPU interleave.
+// Keep the interrupt asserted after the line is released until it is taken, or for a short time if it is not.
+template <int Which>
+void hikaru_state::ipi_w(int state)
+{
+	if (state == m_ipi_line[Which])
+		return;
+
+	m_ipi_line[Which] = state;
+	if (!state)
+	{
+		m_ipi_acked[Which] = 0;
+		m_ipi_timer[Which]->adjust(attotime::never);
+		ipi_target(Which).set_input_line(SH4_IRL3, ASSERT_LINE);
+	}
+	else if (m_ipi_acked[Which])
+		ipi_target(Which).set_input_line(SH4_IRL3, CLEAR_LINE);
+	else
+		m_ipi_timer[Which]->adjust(attotime::from_usec(10));
+}
+
+template <int Which>
+TIMER_CALLBACK_MEMBER(hikaru_state::ipi_expire)
+{
+	ipi_target(Which).set_input_line(SH4_IRL3, CLEAR_LINE);
+}
+
+template <int Which>
+IRQ_CALLBACK_MEMBER(hikaru_state::ipi_ack)
+{
+	if (irqline == SH4_IRL3)
+	{
+		m_ipi_acked[Which] = 1;
+		if (m_ipi_line[Which])
+		{
+			m_ipi_timer[Which]->adjust(attotime::never);
+			device.execute().set_input_line(SH4_IRL3, CLEAR_LINE);
+		}
+	}
+	return 0;
 }
 
 void hikaru_state::irq_update()
@@ -688,21 +2076,15 @@ void hikaru_state::irq_update()
 	m_maincpu->set_input_line(SH4_IRL2, (m_irq_pending & m_irq_mask) ? ASSERT_LINE : CLEAR_LINE);
 }
 
-#if 0
 void hikaru_state::gpu_irq(int state)
 {
 	if (state)
-	{
 		m_irq_pending |= 1;
-		m_slave->set_input_line(SH4_IRL2, ASSERT_LINE);
-	}
-	else {
+	else
 		m_irq_pending &= ~1;
-		m_slave->set_input_line(SH4_IRL2, CLEAR_LINE);
-	}
+
 	irq_update();
 }
-#endif
 
 void hikaru_state::szk_irq(int state)
 {
@@ -884,8 +2266,52 @@ static INPUT_PORTS_START( hikaru )
 	PORT_BIT( 0x07ff, IP_ACTIVE_LOW, IPT_UNUSED )
 INPUT_PORTS_END
 
+static INPUT_PORTS_START( sgnascar )
+	PORT_INCLUDE( hikaru )
+
+	// test and service buttons are wired to the JVS I/O board
+	PORT_MODIFY("TILT")
+	PORT_SERVICE_NO_TOGGLE( 0x80, IP_ACTIVE_HIGH )
+
+	// TODO: selecting a test menu entry with the test button doesn't work
+	PORT_MODIFY("P1")
+	PORT_BIT( 0x8000, IP_ACTIVE_HIGH, IPT_START1 )
+	PORT_BIT( 0x4000, IP_ACTIVE_HIGH, IPT_SERVICE1 )
+	PORT_BIT( 0x1000, IP_ACTIVE_HIGH, IPT_BUTTON1 ) PORT_NAME("View Change")
+	PORT_BIT( 0x2fff, IP_ACTIVE_HIGH, IPT_UNKNOWN )
+
+	// 4-speed H-pattern shifter: up, down, left, right switches
+	PORT_MODIFY("P2")
+	PORT_BIT( 0x3c00, IP_ACTIVE_HIGH, IPT_CUSTOM ) PORT_CUSTOM_MEMBER(FUNC(hikaru_state::sgnascar_shifter_r))
+	PORT_BIT( 0xc3ff, IP_ACTIVE_HIGH, IPT_UNKNOWN )
+
+	PORT_START("GEARS")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON2 ) PORT_NAME("Gear 1") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(hikaru_state::sgnascar_gear_changed), 1)
+	PORT_BIT( 0x02, IP_ACTIVE_HIGH, IPT_BUTTON3 ) PORT_NAME("Gear 2") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(hikaru_state::sgnascar_gear_changed), 2)
+	PORT_BIT( 0x04, IP_ACTIVE_HIGH, IPT_BUTTON4 ) PORT_NAME("Gear 3") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(hikaru_state::sgnascar_gear_changed), 3)
+	PORT_BIT( 0x08, IP_ACTIVE_HIGH, IPT_BUTTON5 ) PORT_NAME("Gear 4") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(hikaru_state::sgnascar_gear_changed), 4)
+
+	PORT_MODIFY("A0")
+	PORT_BIT( 0xff00, 0x8000, IPT_PADDLE ) PORT_MINMAX(0x0000, 0xff00) PORT_SENSITIVITY(30) PORT_KEYDELTA(30) PORT_NAME("Steering Wheel")
+
+	PORT_MODIFY("A1")
+	PORT_BIT( 0xff00, 0x0000, IPT_PEDAL ) PORT_MINMAX(0x0000, 0xff00) PORT_SENSITIVITY(100) PORT_KEYDELTA(40) PORT_NAME("Gas Pedal")
+	PORT_BIT( 0x00ff, IP_ACTIVE_LOW, IPT_UNUSED )
+
+	PORT_MODIFY("A2")
+	PORT_BIT( 0xff00, 0x0000, IPT_PEDAL2 ) PORT_MINMAX(0x0000, 0xff00) PORT_SENSITIVITY(100) PORT_KEYDELTA(40) PORT_NAME("Brake Pedal")
+	PORT_BIT( 0x00ff, IP_ACTIVE_LOW, IPT_UNUSED )
+INPUT_PORTS_END
+
 void hikaru_state::localbus_map(address_map& map)
 {
+	// Antarctic ASIC BAR0
+	map(0x00000000, 0x000000ff).rw(tag(), FUNC(hikaru_state::antarctic_r), FUNC(hikaru_state::antarctic_w));
+	map(0x00002000, 0x00002fff).lr32(NAME([](offs_t offset) { return offset ? 0 : 1; })); // other registers are read by the games every frame, performance counters?
+	// Antarctic ASIC BAR1
+	map(0x04000000, 0x043fffff).ram().share("^texram0");
+	map(0x06000000, 0x063fffff).ram().share("^texram1");
+
 	// master bridge "Local Bus" area
 //  map(0x00000000, 0x001fffff).rom();   // boot ROM
 	map(0x00400000, 0x007fffff).noprw(); // r/w trigger "OKB_CS" line to PLD between Antarctic and Africa, purpose unknown
@@ -927,6 +2353,9 @@ void hikaru_state::localbus_map(address_map& map)
 		NAME([this](offs_t offset, uint32_t data, uint32_t mem_mask) { space_main_sh4->write_dword(0x0c000000 + (offset << 2), data, mem_mask); })
 	);
 //  78000000 master bridge local RAM, not present in Hikaru
+
+	// Eurasia ASIC
+	// 0xf2000000-0xf37fffff is mapped by install_eurasia(), PCI host unmaps this area on reset
 
 // PCI
 
@@ -979,6 +2408,7 @@ void hikaru_state::sh4_map_main(address_map &map)
 	map(0x00000000, 0x03ffffff).rw(m_315_6154, FUNC(sega_315_6154_device::aperture_r<2>), FUNC(sega_315_6154_device::aperture_w<2>));
 	map(0x00000000, 0x001fffff).rom().region("maincpu", 0);
 	map(0x04000000, 0x040000ff).rw(m_315_6154, FUNC(sega_315_6154_device::registers_r), FUNC(sega_315_6154_device::registers_w));
+	map(0x04000100, 0x07ffffff).nopr(); // suppress log, boot ROM loads 32MB from the 16MB aperture page
 	map(0x0c000000, 0x0dffffff).ram().share("main_ram");
 	map(0x14000000, 0x17ffffff).rw(m_315_6154, FUNC(sega_315_6154_device::aperture_r<0>), FUNC(sega_315_6154_device::aperture_w<0>));
 	map(0x18000000, 0x1bffffff).rw(m_315_6154, FUNC(sega_315_6154_device::aperture_r<1>), FUNC(sega_315_6154_device::aperture_w<1>));
@@ -1015,6 +2445,7 @@ void hikaru_state::hikaru(machine_config &config)
 	m_maincpu->set_sh4_clock(CPU_CLOCK);
 	m_maincpu->set_addrmap(AS_PROGRAM, &hikaru_state::sh4_map_main);
 	m_maincpu->set_addrmap(AS_IO, &hikaru_state::sh4_io_main);
+	m_maincpu->set_irq_acknowledge_callback(FUNC(hikaru_state::ipi_ack<1>));
 //  m_maincpu->set_force_no_drc(true);
 //  m_maincpu->set_vblank_int("screen", FUNC(hikaru_state::vblank));
 
@@ -1031,6 +2462,7 @@ void hikaru_state::hikaru(machine_config &config)
 	m_slave->set_sh4_clock(CPU_CLOCK);
 	m_slave->set_addrmap(AS_PROGRAM, &hikaru_state::sh4_map_slave);
 	m_slave->set_addrmap(AS_IO, &hikaru_state::sh4_io_slave);
+	m_slave->set_irq_acknowledge_callback(FUNC(hikaru_state::ipi_ack<0>));
 //  m_slave->set_force_no_drc(true);
 
 	PCI_ROOT(config, "pci0");
@@ -1058,7 +2490,7 @@ void hikaru_state::hikaru(machine_config &config)
 	sega837.set_port_tags("TILT", "P1", "P2", "A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "OUTPUT");
 
 	EEPROM_93C46_8BIT(config, m_eeprom);
-	EEPROM_93C46_8BIT(config, "mie_eeprom");
+	EEPROM_93C46_8BIT(config, m_mie_eeprom);
 	X76F100(config, m_rombd_eeprom);
 	NVRAM(config, "nvram", nvram_device::DEFAULT_ALL_0);
 
@@ -1067,6 +2499,7 @@ void hikaru_state::hikaru(machine_config &config)
 	screen.set_raw(51894580 / 2, 818, 158, 798, 528, 36, 516); // 31KHz mode
 	//screen.set_raw(31996040 / 2, 639, 120, 616, 416, 29, 406); // 24KHz mode
 	screen.set_screen_update(FUNC(hikaru_state::screen_update_hikaru));
+	screen.screen_vblank().set(FUNC(hikaru_state::vblank_w));
 
 	SPEAKER(config, "speaker", 2).front();
 
@@ -1093,6 +2526,28 @@ void hikaru_state::hikaru(machine_config &config)
 	m_aica1->add_route(1, "speaker", 1.0, 1);
 
 	AICARTC(config, "aicartc1", XTAL(32'768));
+}
+
+// Boot ROM settings, two copies of 64 bytes: signature, country (offset 4, 1 = Japan, 2 = USA), ..., CRC.
+// If they are not valid the boot ROM uses its defaults, which are the same as here but for USA,
+// and refuses to start (error 7) ROM boards which do not have that country enabled in the header (offset 0x3f3).
+// Handcrafted, not a dump.
+static const uint8_t mie_eeprom_jpn[0x80] =
+{
+#define HIKARU_SETTINGS_JPN \
+	0x17, 0x02, 0x62, 0x19, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x00, \
+	0x11, 0x11, 0x11, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, \
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, \
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x82, 0xd9
+	HIKARU_SETTINGS_JPN,
+	HIKARU_SETTINGS_JPN
+#undef HIKARU_SETTINGS_JPN
+};
+
+void hikaru_state::hikaru_jpn(machine_config &config)
+{
+	hikaru(config);
+	m_mie_eeprom->default_data(mie_eeprom_jpn, sizeof(mie_eeprom_jpn));
 }
 
 void hikaru_state::hikaru_5881(machine_config& config)
@@ -1484,8 +2939,8 @@ GAME( 1999, braveff,   hikaru,   hikaru,      hikaru, hikaru_state, init_hikaru,
 GAME( 2000, airtrix,   hikaru,   hikaru_5881, hikaru, hikaru_state, init_hikaru, ROT0, "Sega / Hitmaker",         "Air Trix (Rev A)", MACHINE_NO_SOUND|MACHINE_NOT_WORKING )
 GAME( 2000, airtrixo,  airtrix,  hikaru_5881, hikaru, hikaru_state, init_hikaru, ROT0, "Sega / Hitmaker",         "Air Trix (original)", MACHINE_NO_SOUND|MACHINE_NOT_WORKING )
 GAME( 2000, hikcheck,  hikaru,   hikaru_5881, hikaru, hikaru_state, init_hikaru, ROT0, "Sega",                    "Hikaru Check ROM Board", MACHINE_NO_SOUND|MACHINE_NOT_WORKING )
-GAME( 2000, sgnascar,  hikaru,   hikaru,      hikaru, hikaru_state, init_hikaru, ROT0, "Sega / Electronic Arts",  "NASCAR Arcade (Rev A)", MACHINE_NO_SOUND|MACHINE_NOT_WORKING )
-GAME( 2000, sgnascaro, sgnascar, hikaru,      hikaru, hikaru_state, init_hikaru, ROT0, "Sega / Electronic Arts",  "NASCAR Arcade (original)", MACHINE_NO_SOUND|MACHINE_NOT_WORKING )
+GAME( 2000, sgnascar,  hikaru,   hikaru_jpn,  sgnascar, hikaru_state, init_hikaru, ROT0, "Sega / Electronic Arts",  "NASCAR Arcade (Rev A)", MACHINE_NO_SOUND|MACHINE_NOT_WORKING )
+GAME( 2000, sgnascaro, sgnascar, hikaru,      sgnascar, hikaru_state, init_hikaru, ROT0, "Sega / Electronic Arts",  "NASCAR Arcade (original)", MACHINE_NO_SOUND|MACHINE_NOT_WORKING )
 GAME( 2000, pharrier,  hikaru,   hikaru_5881, hikaru, hikaru_state, init_hikaru, ROT0, "Sega / Amusement Vision", "Planet Harriers (Rev A)", MACHINE_NO_SOUND|MACHINE_NOT_WORKING )
 GAME( 2000, swracer,   hikaru,   hikaru_5881, hikaru, hikaru_state, init_hikaru, ROT0, "Sega / Lucas Arts",       "Star Wars: Racer Arcade", MACHINE_NO_SOUND|MACHINE_NOT_WORKING )
 GAME( 2001, von4,      hikaru,   hikaru,      hikaru, hikaru_state, init_hikaru, ROT0, "Sega / Hitmaker",         "Cyber Troopers Virtual-On 4: Force (Rev E)", MACHINE_NO_SOUND|MACHINE_NOT_WORKING ) // game version may be switched to 7.5, 7.6 or 7.7 via password in game test mode
