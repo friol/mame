@@ -2434,47 +2434,47 @@ void tms34020_device::rpix_b(uint16_t op)
 	RPIX(B);
 }
 
-void tms34020_device::setcdp(uint16_t op)
+// Convert a pitch to the format of the CONVxP registers: the position of the leftmost one, as
+// returned by LMO, for each of the two powers of two that add up to it.
+uint16_t tms34020_device::pitch_conversion(uint32_t pitch)
 {
-	off_t dptch = DPTCH();
-
-	// Check whether we're dealing with an even number
-	if ((dptch & 1) == 0)
+	if ((pitch & 1) == 0)
 	{
-		switch (std::popcount(uint32_t(dptch)))
+		switch (std::popcount(pitch))
 		{
 			// .. only single bit set, pitch is power of two!
 			case 1:
-			{
-				m_convdp = std::bit_width(uint32_t(dptch));
 				COUNT_CYCLES(4);
-				return;
-			}
+				return std::countl_zero(pitch);
+
 			// .. two bits, we can decompose it to sum of two power of two numbers
 			case 2:
-			{
-				uint16_t v1 = std::bit_width(uint32_t(dptch));
-				uint16_t v2 = std::bit_width(uint32_t(dptch) & ~(uint32_t(1) << (v1 - 1)));
-
-				m_convdp = v2 | (v1 << 8);
 				COUNT_CYCLES(6);
-				return;
-			}
+				return (31 - std::countr_zero(pitch)) | (std::countl_zero(pitch) << 8);
 		}
 	}
-	// Default to arbitrary number, setting pitch to 0
-	m_convdp = 0;
+
+	// Default to arbitrary number, which makes the CPU multiply by the pitch itself
 	COUNT_CYCLES(3);
+	return 0;
+}
+
+void tms34020_device::setcdp(uint16_t op)
+{
+	IOREG(REG020_CONVDP) = pitch_conversion(DPTCH());
+	m_convdp = DPTCH();
 }
 
 void tms34020_device::setcmp(uint16_t op)
 {
-	logerror("020:setcmp\n");
+	IOREG(REG020_CONVMP) = pitch_conversion(MPTCH());
+	m_convmp = MPTCH();
 }
 
 void tms34020_device::setcsp(uint16_t op)
 {
-	logerror("020:setcsp\n");
+	IOREG(REG020_CONVSP) = pitch_conversion(SPTCH());
+	m_convsp = SPTCH();
 }
 
 void tms34020_device::swapf_a(uint16_t op)

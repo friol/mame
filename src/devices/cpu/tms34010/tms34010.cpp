@@ -198,6 +198,7 @@ device_memory_interface::space_config_vector tms340x0_device::memory_space_confi
 #define COLOR0()       BREG(8)
 #define COLOR1()       BREG(9)
 #define COUNT()        BREG(10)
+#define MPTCH()        BREG(11) // TMS34020 only
 #define INC1_X()       BREG_X(11)
 #define INC1_Y()       BREG_Y(11)
 #define INC2_X()       BREG_X(12)
@@ -393,19 +394,28 @@ inline int32_t tms340x0_device::POP()
 // TMS34010 User's Guide, section 7 (Plane Masking). Protected planes
 // read as zero before raster operations and retain their original bits
 // on write. Register sources and non-pixel memory accesses are unaffected.
-uint16_t tms340x0_device::plane_mask() const
+// The mask of the TMS34020 is 32 bits wide, one bit for each data line.
+uint16_t tms340x0_device::plane_mask(offs_t address) const
 {
-	return m_is_34020 ? 0 : IOREG(REG_PMASK);
+	if (m_is_34020)
+		return IOREG(BIT(address, 4) ? REG020_PMASKH : REG020_PMASKL);
+	else
+		return IOREG(REG_PMASK);
+}
+
+uint32_t tms340x0_device::plane_mask_32() const
+{
+	return plane_mask(0) | (uint32_t(plane_mask(0x10)) << 16);
 }
 
 uint16_t tms340x0_device::pixel_read_word(offs_t address)
 {
-	return TMS34010_RDMEM_WORD(address) & ~plane_mask();
+	return TMS34010_RDMEM_WORD(address) & ~plane_mask(address);
 }
 
 void tms340x0_device::pixel_write_word(offs_t address, uint16_t data)
 {
-	uint16_t const mask = plane_mask();
+	uint16_t const mask = plane_mask(address);
 	if (mask)
 		data = (data & ~mask) | (TMS34010_RDMEM_WORD(address) & mask);
 	TMS34010_WRMEM_WORD(address, data);
@@ -414,8 +424,16 @@ void tms340x0_device::pixel_write_word(offs_t address, uint16_t data)
 // Reuse the destination word already fetched for a partial write or raster operation.
 void tms340x0_device::pixel_write_word(offs_t address, uint16_t data, uint16_t original)
 {
-	uint16_t const mask = plane_mask();
+	uint16_t const mask = plane_mask(address);
 	TMS34010_WRMEM_WORD(address, (data & ~mask) | (original & mask));
+}
+
+void tms340x0_device::pixel_write_dword(offs_t address, uint32_t data)
+{
+	uint32_t const mask = plane_mask_32();
+	if (mask)
+		data = (data & ~mask) | (TMS34010_RDMEM_DWORD(address) & mask);
+	TMS34010_WRMEM_DWORD(address, data);
 }
 
 
@@ -436,8 +454,7 @@ uint32_t tms340x0_device::read_pixel_16(offs_t offset)
 }
 uint32_t tms340x0_device::read_pixel_32(offs_t offset)
 {
-	/* TODO: Plane masking */
-	return TMS34010_RDMEM_DWORD(offset & 0xffffffe0);
+	return TMS34010_RDMEM_DWORD(offset & 0xffffffe0) & ~plane_mask_32();
 }
 
 /* Shift register read */
@@ -485,7 +502,7 @@ uint32_t tms340x0_device::read_pixel_shiftreg(offs_t offset)
 #define WP_R(m1,m2)                                                                         \
 	uint32_t a = offset & 0xfffffff0;                                                       \
 	uint32_t const original = TMS34010_RDMEM_WORD(a);                                       \
-	uint32_t pix = original & ~plane_mask();                                                \
+	uint32_t pix = original & ~plane_mask(a);                                                \
 	uint32_t shiftcount = offset & m1;                                                      \
 																							\
 	data = (this->*m_raster_op)(data & m2, (pix >> shiftcount) & m2) & m2;                  \
@@ -496,7 +513,7 @@ uint32_t tms340x0_device::read_pixel_shiftreg(offs_t offset)
 #define WP_R_T(m1,m2)                                                                       \
 	uint32_t a = offset & 0xfffffff0;                                                       \
 	uint32_t const original = TMS34010_RDMEM_WORD(a);                                       \
-	uint32_t pix = original & ~plane_mask();                                                \
+	uint32_t pix = original & ~plane_mask(a);                                                \
 	uint32_t shiftcount = offset & m1;                                                      \
 																							\
 	data = (this->*m_raster_op)(data & m2, (pix >> shiftcount) & m2) & m2;                  \
@@ -517,8 +534,7 @@ void tms340x0_device::write_pixel_16(offs_t offset, uint32_t data)
 }
 void tms340x0_device::write_pixel_32(offs_t offset, uint32_t data)
 {
-	/* TODO: plane masking */
-	TMS34010_WRMEM_DWORD(offset & 0xffffffe0, data);
+	pixel_write_dword(offset & 0xffffffe0, data);
 }
 
 /* No Raster Op + Transparency */
@@ -533,9 +549,8 @@ void tms340x0_device::write_pixel_t_16(offs_t offset, uint32_t data)
 }
 void tms340x0_device::write_pixel_t_32(offs_t offset, uint32_t data)
 {
-	/* TODO: plane masking */
 	if (data)
-		TMS34010_WRMEM_DWORD(offset & 0xffffffe0, data);
+		pixel_write_dword(offset & 0xffffffe0, data);
 }
 
 /* Raster Op + No Transparency */
@@ -547,14 +562,13 @@ void tms340x0_device::write_pixel_r_16(offs_t offset, uint32_t data)
 {
 	uint32_t a = offset & 0xfffffff0;
 	uint32_t const original = TMS34010_RDMEM_WORD(a);
-	data = (this->*m_raster_op)(data, original & ~plane_mask());
+	data = (this->*m_raster_op)(data, original & ~plane_mask(a));
 	pixel_write_word(a, data, original);
 }
 void tms340x0_device::write_pixel_r_32(offs_t offset, uint32_t data)
 {
-	/* TODO: plane masking */
 	uint32_t a = offset & 0xffffffe0;
-	TMS34010_WRMEM_DWORD(a, (this->*m_raster_op)(data, TMS34010_RDMEM_DWORD(a)));
+	pixel_write_dword(a, (this->*m_raster_op)(data, TMS34010_RDMEM_DWORD(a) & ~plane_mask_32()));
 }
 
 /* Raster Op + Transparency */
@@ -566,19 +580,18 @@ void tms340x0_device::write_pixel_r_t_16(offs_t offset, uint32_t data)
 {
 	uint32_t a = offset & 0xfffffff0;
 	uint32_t const original = TMS34010_RDMEM_WORD(a);
-	data = (this->*m_raster_op)(data, original & ~plane_mask());
+	data = (this->*m_raster_op)(data, original & ~plane_mask(a));
 
 	if (data)
 		pixel_write_word(a, data, original);
 }
 void tms340x0_device::write_pixel_r_t_32(offs_t offset, uint32_t data)
 {
-	/* TODO: plane masking */
 	uint32_t a = offset & 0xffffffe0;
-	data = (this->*m_raster_op)(data, TMS34010_RDMEM_DWORD(a));
+	data = (this->*m_raster_op)(data, TMS34010_RDMEM_DWORD(a) & ~plane_mask_32());
 
 	if (data)
-		TMS34010_WRMEM_DWORD(a, data);
+		pixel_write_dword(a, data);
 }
 
 /* Shift register write */
@@ -1451,11 +1464,6 @@ void tms34020_device::io_register_w(offs_t offset, u16 data, u16 mem_mask)
 				case 0x10: m_pixelshift = 4; break;
 				case 0x20: m_pixelshift = 5; break;
 			}
-			break;
-
-		case REG020_PMASKL:
-		case REG020_PMASKH:
-			if (data) logerror("Plane masking not supported. %s\n", machine().describe_context());
 			break;
 
 		case REG020_DPYCTL:

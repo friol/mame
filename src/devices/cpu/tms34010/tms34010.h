@@ -351,10 +351,12 @@ protected:
 	uint16_t              m_shiftreg[(8 * 512 * sizeof(uint16_t))/2];
 
 
-	uint16_t plane_mask() const;
+	uint16_t plane_mask(offs_t address) const;
+	uint32_t plane_mask_32() const;
 	uint16_t pixel_read_word(offs_t address);
 	void pixel_write_word(offs_t address, uint16_t data);
 	void pixel_write_word(offs_t address, uint16_t data, uint16_t original);
+	void pixel_write_dword(offs_t address, uint32_t data);
 
 	virtual uint32_t TMS34010_RDMEM_WORD(offs_t A) = 0;
 	virtual uint32_t TMS34010_RDMEM_DWORD(offs_t A) = 0;
@@ -1073,6 +1075,7 @@ protected:
 	void rmo_b(uint16_t op);
 	void rpix_a(uint16_t op);
 	void rpix_b(uint16_t op);
+	uint16_t pitch_conversion(uint32_t pitch);
 	void setcdp(uint16_t op);
 	void setcmp(uint16_t op);
 	void setcsp(uint16_t op);
