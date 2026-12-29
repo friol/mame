@@ -15993,6 +15993,9 @@ lw840
 @source:brother/pn8800fxb.cpp
 pn8800
 
+@source:brother/wp2450.cpp
+wp2450ds
+
 @source:burroughs/anzterm.cpp
 anzterm
 
