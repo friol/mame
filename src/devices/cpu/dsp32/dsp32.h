@@ -384,7 +384,7 @@ protected:
 	double          m_abuf[4];
 	uint8_t           m_abufreg[4];
 	uint8_t           m_abufVUflags[4];
-	uint8_t           m_abufNZflags[4];
+	double          m_abufNZflags[4];
 	int             m_abufcycle[4];
 	int             m_abuf_index;
 
