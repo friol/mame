@@ -36940,6 +36940,9 @@ att6300p
 @source:olivetti/celint2k.cpp
 celint2kss
 
+@source:olivetti/etv2900.cpp
+etv2900
+
 @source:olivetti/m20.cpp
 m20
 m40
