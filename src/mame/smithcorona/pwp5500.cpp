@@ -284,7 +284,8 @@ void pwp5500_state::fdc_irq_w(int state)
 
 
 //**************************************************************************
-//  8052 SIMULATION
+//  8052 SIMULATION - to change when the Intel 8052 ROM that handles 
+//  keyboard/printer will be dumped
 //**************************************************************************
 
 attotime pwp5500_state::bit_time() const
