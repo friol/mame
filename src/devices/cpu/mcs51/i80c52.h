@@ -26,6 +26,7 @@ protected:
 	virtual std::unique_ptr<util::disasm_interface> create_disassembler() override;
 
 	virtual void sfr_map(address_map &map) override ATTR_COLD;
+	virtual bool manage_idle_on_interrupt(u16 ints) override;
 
 	u8 iph_r();
 	void iph_w(u8 data);

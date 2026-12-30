@@ -106,6 +106,21 @@ void i80c52_device::sfr_map(address_map &map)
 	map(0xa2, 0xa2); // AUXR1
 }
 
+bool i80c52_device::manage_idle_on_interrupt(u16 ints)
+{
+	// only the external interrupts (INT0 and INT1) terminate power-down mode
+	if (BIT(m_pcon, PCON_PD))
+	{
+		if (!BIT(ints, 0) && !BIT(ints, 2))
+			return true;
+		set_pd(0);
+	}
+
+	// any interrupt terminates idle mode
+	set_idl(0);
+	return false;
+}
+
 u8 i80c52_device::iph_r()
 {
 	return m_iph;
@@ -166,9 +181,15 @@ std::unique_ptr<util::disasm_interface> ds80c320_device::create_disassembler()
     selected in CKCON.
 
     TODO:
-    - second serial port: only mode 1 reception is emulated, transmission
-      completes at once without driving TXD1 and SMOD_1 is taken as 0
+    - second serial port: only mode 1 reception is emulated, without RB8 and
+      SM2, transmission completes at once without driving TXD1 and SMOD_1 is
+      taken as 0
+    - second serial port: the baud rate assumes that timer 1 is running in
+      auto-reload mode, without checking TCON and TMOD
     - second data pointer, external interrupts 2-5, watchdog, power-fail
+    - timed access (TA), T2MOD, STATUS, SADDR1 and SADEN1
+    - framing error detection (SMOD0)
+    - ring oscillator and band-gap selection (EXIF)
 */
 
 void ds80c320_device::device_start()
@@ -207,6 +228,7 @@ void ds80c320_device::sfr_map(address_map &map)
 	i80c52_device::sfr_map(map);
 	map(0x8d, 0x8d).w(FUNC(ds80c320_device::ds80c320_th1_w));
 	map(0x8e, 0x8e).rw(FUNC(ds80c320_device::ckcon_r), FUNC(ds80c320_device::ckcon_w));
+	map(0xb7, 0xb7).unmaprw(); // no IPH
 	map(0xb8, 0xb8).w(FUNC(ds80c320_device::ds80c320_ip_w));
 	map(0xc0, 0xc0).rw(FUNC(ds80c320_device::scon1_r), FUNC(ds80c320_device::scon1_w));
 	map(0xc1, 0xc1).rw(FUNC(ds80c320_device::sbuf1_r), FUNC(ds80c320_device::sbuf1_w));
