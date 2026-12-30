@@ -34,12 +34,17 @@
 
 #include "endianness.h"
 
+#include <algorithm>
+
 
 //**************************************************************************
 //  DEBUGGING
 //**************************************************************************
 
 #define DETECT_MISALIGNED_MEMORY    0
+
+// starting age, in cycles, of the entries in the accumulator history
+static constexpr int ABUF_CYCLE_MAX = 12345678;
 
 
 
@@ -293,7 +298,7 @@ void dsp32c_device::device_reset()
 	A_1 = 1.0;
 
 	// init internal stuff
-	m_abufcycle[0] = m_abufcycle[1] = m_abufcycle[2] = m_abufcycle[3] = 12345678;
+	std::fill(std::begin(m_abufcycle), std::end(m_abufcycle), ABUF_CYCLE_MAX);
 	m_mbufaddr[0] = m_mbufaddr[1] = m_mbufaddr[2] = m_mbufaddr[3] = 1;
 }
 
@@ -588,10 +593,10 @@ void dsp32c_device::execute_run()
 		execute_one();
 
 	// normalize buffered accumulator values
-	m_abufcycle[0] -= m_icount;
-	m_abufcycle[1] -= m_icount;
-	m_abufcycle[2] -= m_icount;
-	m_abufcycle[3] -= m_icount;
+	// only the last few instructions matter, so limit the age of the older ones; otherwise it
+	// overflows when the program does not use the DAU for a long time
+	for (int &cycle : m_abufcycle)
+		cycle = std::min(cycle - m_icount, ABUF_CYCLE_MAX);
 }
 
 

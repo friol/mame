@@ -531,7 +531,7 @@ TMS340X0_SCANLINE_IND16_CB_MEMBER(metalmx_side_device::scanline_update)
 //            bit 24 = new right edge, bit 25 = new left edge, bit 26 = edges have a 1/z
 //            a-b, c-d = vertices at the ends of the left and right edge (bit 3 of a is always set)
 //  2010xxxx  mode: bit 13 = texture enable
-//  2813000n  vertex n: Y, color
+//  2813000n  vertex n: Y, color (red and green, blue)
 //  2912xxxx  ? (always fffe, might be the transparent color)
 //  2a13xxxx  ? (always 512 x 512, might be the scale of the texture coordinates)
 //  2c16000n  vertex n: Y, 1/z, ?, texture coordinates, color
@@ -608,8 +608,8 @@ void metalmx_side_device::tgs_execute()
 			v.w = perspective ? (data[1] / 65536.0) : 1.0;
 			v.u = perspective ? (data[3] >> 16) : 0;
 			v.v = perspective ? (data[3] & 0xffff) : 0;
-			v.color[0] = color[0] & 0xffff;
-			v.color[1] = color[0] >> 16;
+			v.color[0] = color[0] >> 16;
+			v.color[1] = color[0] & 0xffff;
 			v.color[2] = color[1] >> 16;
 		}
 		break;
@@ -969,7 +969,11 @@ void metalmx_side_device::adc_latch_w(offs_t offset, uint32_t data)
 
 uint32_t metalmx_side_device::adc8_r()
 {
-	return m_adc8[m_adc_latch & 7]->read() << 24;
+	int const channel = m_adc_latch & 7;
+	uint32_t data = m_adc8[channel]->read();
+	if (channel == 0)
+		data = data * 0xff / 100;
+	return data << 24;
 }
 
 void metalmx_side_device::adc12_start_w(uint32_t data)
@@ -1450,14 +1454,14 @@ static INPUT_PORTS_START( metalmx_left )
 	PORT_BIT( 0x00008000, IP_ACTIVE_LOW, IPT_UNKNOWN )
 
 	// COINS
-	PORT_BIT( 0x00010000, IP_ACTIVE_LOW, IPT_COIN1 )
-	PORT_BIT( 0x00020000, IP_ACTIVE_LOW, IPT_COIN2 )
-	PORT_BIT( 0x00040000, IP_ACTIVE_LOW, IPT_COIN3 )
-	PORT_BIT( 0x00080000, IP_ACTIVE_LOW, IPT_COIN4 )
+	PORT_BIT( 0x00010000, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_BIT( 0x00020000, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_BIT( 0x00040000, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_BIT( 0x00080000, IP_ACTIVE_LOW, IPT_UNUSED )
 	PORT_BIT( 0x00100000, IP_ACTIVE_LOW, IPT_UNUSED )
 	PORT_BIT( 0x00200000, IP_ACTIVE_HIGH, IPT_SERVICE ) PORT_TOGGLE
-	PORT_BIT( 0x00400000, IP_ACTIVE_LOW, IPT_UNUSED )
-	PORT_BIT( 0x00800000, IP_ACTIVE_LOW, IPT_UNUSED )
+	PORT_BIT( 0x00400000, IP_ACTIVE_LOW, IPT_COIN2 )
+	PORT_BIT( 0x00800000, IP_ACTIVE_LOW, IPT_COIN1 )
 
 	// AUX
 	PORT_BIT( 0x01000000, IP_ACTIVE_HIGH, IPT_UNKNOWN )
@@ -1503,14 +1507,14 @@ static INPUT_PORTS_START( metalmx_left )
 	PORT_BIT( 0x40000000, IP_ACTIVE_LOW, IPT_UNKNOWN )
 	PORT_BIT( 0x80000000, IP_ACTIVE_LOW, IPT_UNKNOWN )
 
-	PORT_START("ADC8.0")
-	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
+	PORT_START("ADC8.0")    // volume pot inside the cabinet, in percent
+	PORT_ADJUSTER( 100, "Left Cabinet Volume" )
 
 	PORT_START("ADC8.1")
 	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
 
-	PORT_START("ADC8.2")
-	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
+	PORT_START("ADC8.2")    // the reading falls when the pedal is pressed
+	PORT_BIT( 0xff, 0x00, IPT_PEDAL ) PORT_MINMAX(0x00, 0xff) PORT_INVERT PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_CODE_INC(KEYCODE_UP) PORT_NAME("P1 Throttle")
 
 	PORT_START("ADC8.3")
 	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
@@ -1528,7 +1532,7 @@ static INPUT_PORTS_START( metalmx_left )
 	PORT_BIT( 0xff, 0x80, IPT_UNKNOWN )
 
 	PORT_START("ADC12.0")
-	PORT_BIT( 0xfff, 0x800, IPT_UNKNOWN )
+	PORT_BIT( 0xfff, 0x800, IPT_PADDLE ) PORT_MINMAX(0x000, 0xfff) PORT_SENSITIVITY(100) PORT_KEYDELTA(80) PORT_NAME("P1 Steering Wheel")
 
 	PORT_START("ADC12.1")
 	PORT_BIT( 0xfff, 0x800, IPT_UNKNOWN )
@@ -1544,15 +1548,22 @@ static INPUT_PORTS_START( metalmx_right )
 	PORT_INCLUDE( metalmx_left )
 
 	PORT_MODIFY("P1")
-	PORT_BIT( 0x00010000, IP_ACTIVE_LOW, IPT_COIN5 )
-	PORT_BIT( 0x00020000, IP_ACTIVE_LOW, IPT_COIN6 )
-	PORT_BIT( 0x00040000, IP_ACTIVE_LOW, IPT_COIN7 )
-	PORT_BIT( 0x00080000, IP_ACTIVE_LOW, IPT_COIN8 )
+	PORT_BIT( 0x00400000, IP_ACTIVE_LOW, IPT_COIN4 )
+	PORT_BIT( 0x00800000, IP_ACTIVE_LOW, IPT_COIN3 )
 
 	PORT_MODIFY("P2")
 	PORT_BIT( 0x00010000, IP_ACTIVE_LOW, IPT_BUTTON1 ) PORT_PLAYER(2) PORT_NAME("P2 Gear Shift") PORT_TOGGLE
 	PORT_BIT( 0x00020000, IP_ACTIVE_LOW, IPT_BUTTON2 ) PORT_PLAYER(2) PORT_NAME("P2 Fire")
 	PORT_BIT( 0x00040000, IP_ACTIVE_LOW, IPT_BUTTON3 ) PORT_PLAYER(2) PORT_NAME("P2 View Change")
+
+	PORT_MODIFY("ADC8.0")
+	PORT_ADJUSTER( 100, "Right Cabinet Volume" )
+
+	PORT_MODIFY("ADC8.2")
+	PORT_BIT( 0xff, 0x00, IPT_PEDAL ) PORT_MINMAX(0x00, 0xff) PORT_INVERT PORT_SENSITIVITY(100) PORT_KEYDELTA(20) PORT_PLAYER(2) PORT_CODE_INC(KEYCODE_R) PORT_NAME("P2 Throttle")
+
+	PORT_MODIFY("ADC12.0")
+	PORT_BIT( 0xfff, 0x800, IPT_PADDLE ) PORT_MINMAX(0x000, 0xfff) PORT_SENSITIVITY(100) PORT_KEYDELTA(80) PORT_PLAYER(2) PORT_NAME("P2 Steering Wheel")
 INPUT_PORTS_END
 
 ioport_constructor metalmx_side_device::device_input_ports() const
@@ -1715,10 +1726,15 @@ void metalmx_side_device::device_reset_after_children()
 // The game uses the options before it checks them, so it cannot start from a blank zero power RAM.
 // These are the values written by the "reset to factory defaults" options of the test menu, for a
 // cabinet that is not linked to another one.  The words are split: high byte in the timekeeper,
-// low byte in the zero power RAM.  The words at 01e and 1ce are checksums.
+// low byte in the zero power RAM.  The words at 01e, 19e and 1ce are checksums.
+// The words at 180 and 182 are the ends of the steering wheel travel.  The game narrows them and then
+// widens them as the wheel moves, so these values were chosen to start with the wheel centered.
 #define METALMX_DEFAULT_NVRAM(side) \
 	ROM_REGION( 0x800, side ":timekeeper", ROMREGION_ERASE00 ) \
 	ROM_FILL( 0x01e / 2, 1, 0xff ) \
+	ROM_FILL( 0x180 / 2, 1, 0x02 ) \
+	ROM_FILL( 0x182 / 2, 1, 0x0f ) \
+	ROM_FILL( 0x19e / 2, 1, 0xee ) \
 	ROM_FILL( 0x1ce / 2, 1, 0xff ) \
 	ROM_REGION( 0x800, side ":zram", ROMREGION_ERASE00 ) \
 	ROM_FILL( 0x012 / 2, 1, 0x03 ) \
@@ -1726,6 +1742,8 @@ void metalmx_side_device::device_reset_after_children()
 	ROM_FILL( 0x01a / 2, 1, 0x01 ) \
 	ROM_FILL( 0x01c / 2, 1, 0x01 ) \
 	ROM_FILL( 0x01e / 2, 1, 0xf9 ) \
+	ROM_FILL( 0x182 / 2, 1, 0xb7 ) \
+	ROM_FILL( 0x19e / 2, 1, 0x49 ) \
 	ROM_FILL( 0x1a0 / 2, 1, 0x78 ) \
 	ROM_FILL( 0x1a2 / 2, 1, 0x02 ) \
 	ROM_FILL( 0x1a4 / 2, 1, 0x0a ) \
