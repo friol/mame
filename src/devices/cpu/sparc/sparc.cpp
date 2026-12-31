@@ -50,6 +50,7 @@
 #include "logmacro.h"
 
 DEFINE_DEVICE_TYPE(SPARCV7, sparcv7_device, "sparcv7", "Sun SPARC v7")
+DEFINE_DEVICE_TYPE(CY7C601, cy7c601_device, "cy7c601", "Cypress CY7C601")
 DEFINE_DEVICE_TYPE(SPARCV8, sparcv8_device, "sparcv8", "Sun SPARC v8")
 DEFINE_DEVICE_TYPE(MB86930, mb86930_device, "mb86930", "Fujitsu MB86930 'SPARClite'")
 
@@ -88,6 +89,7 @@ const char *const sparc_base_device::DEFAULT_ASI_NAMES[16] =
 sparc_base_device::sparc_base_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock)
 	: cpu_device(mconfig, type, tag, owner, clock)
 	, m_mmu(*this, finder_base::DUMMY_TAG)
+	, m_error_cb(*this)
 {
 	m_debugger_config = address_space_config("debug", ENDIANNESS_BIG, 32, 32);
 
@@ -112,6 +114,16 @@ sparcv7_device::sparcv7_device(const machine_config &mconfig, const char *tag, d
 
 sparcv7_device::sparcv7_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock)
 	: sparc_base_device(mconfig, type, tag, owner, clock)
+{
+}
+
+
+//-------------------------------------------------
+//  cy7c601_device - constructor
+//-------------------------------------------------
+
+cy7c601_device::cy7c601_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: sparcv7_device(mconfig, CY7C601, tag, owner, clock)
 {
 }
 
@@ -247,6 +259,11 @@ void sparc_base_device::device_start()
 #endif
 
 	NWINDOWS = 7;
+	m_fsr_ver = FSR_VER;
+	m_fpu_stdfq_empty_trap = true;
+	m_fpu_accrue_trapped = false;
+	m_fpq_address = 0;
+	m_fpq_insn = 0;
 	PSR = 0;
 	m_ver = 0;
 	m_impl = 0;
@@ -440,6 +457,8 @@ void sparc_base_device::device_start()
 	save_item(NAME(m_cp_disabled));
 	save_item(NAME(m_fp_exception));
 	save_item(NAME(m_fp_exception_pending));
+	save_item(NAME(m_fpq_address));
+	save_item(NAME(m_fpq_insn));
 	save_item(NAME(m_fpr_pending));
 	save_item(NAME(m_pending_fpr));
 	save_item(NAME(m_cp_exception));
@@ -566,6 +585,23 @@ void sparc_base_device::device_reset()
 	m_ss1_next_entry_point = ~0;
 	m_ss1_next_stack = ~0;
 #endif
+}
+
+void cy7c601_device::device_start()
+{
+	sparcv7_device::device_start();
+
+	// eight register windows, implementation 1, version 1
+	NWINDOWS = 8;
+	PSR |= (1 << PSR_IMPL_SHIFT) | (1 << PSR_VER_SHIFT);
+
+	// companion FPU is a Weitek 3171, version 3
+	m_fsr_ver = 3 << 17;
+	m_fsr = m_fsr_ver;
+
+	// Solbourne's diagnostics rely on these two
+	m_fpu_stdfq_empty_trap = false;
+	m_fpu_accrue_trapped = true;
 }
 
 void sparcv8_device::device_start()
@@ -1094,14 +1130,20 @@ device_memory_interface::space_config_vector sparc_base_device::memory_space_con
 
 inline uint32_t sparc_base_device::read_word(const uint8_t asi, const uint32_t address, const uint32_t mem_mask)
 {
-	assert(asi < 0x10); // We do not currently support ASIs outside the range used by actual Sun machines.
+	if (asi >= 0x10)
+		return m_mmu.found() ? m_mmu->read_asi(asi, address, mem_mask) : 0;
 	return m_asi[asi | 0x10].read_dword(address, mem_mask);
 }
 
 inline void sparc_base_device::write_word(const uint8_t asi, const uint32_t address, const uint32_t data, const uint32_t mem_mask)
 {
-	assert(asi < 0x10); // We do not currently support ASIs outside the range used by actual Sun machines.
-	return m_asi[asi | 0x10].write_dword(address, data, mem_mask);
+	if (asi >= 0x10)
+	{
+		if (m_mmu.found())
+			m_mmu->write_asi(asi, address, data, mem_mask);
+		return;
+	}
+	m_asi[asi | 0x10].write_dword(address, data, mem_mask);
 }
 
 
@@ -1730,7 +1772,7 @@ void sparc_base_device::execute_wrsr(uint32_t op)
 			return;
 		}
 
-		WIM = result & 0x7f;
+		WIM = result & ((1 << NWINDOWS) - 1);
 		PC = nPC;
 		nPC = nPC + 4;
 	}
@@ -2218,8 +2260,27 @@ void sparc_base_device::execute_store(uint32_t op)
 
 	if (STDFQ)
 	{
-		// assume no floating-point queue for now
-		return;
+		if (fp_exception_check(true))
+			return;
+		if (!(FSR & FSR_QNE))
+		{
+			// nothing in the queue
+			if (m_fpu_stdfq_empty_trap)
+			{
+				fp_sequence_error();
+			}
+			else
+			{
+				PC = nPC;
+				nPC = nPC + 4;
+			}
+			return;
+		}
+	}
+	else if (STF || STDF || STFSR)
+	{
+		if (fp_exception_check(STFSR))
+			return;
 	}
 	if (STDCQ)
 	{
@@ -2272,8 +2333,8 @@ void sparc_base_device::execute_store(uint32_t op)
 	else if (STDFQ)
 	{
 		//byte_mask = 15;
-		data0 = 0;
-		data1 = 0;
+		data0 = m_fpq_address;
+		data1 = m_fpq_insn;
 	}
 	else if (STDCQ)
 	{
@@ -2358,6 +2419,10 @@ void sparc_base_device::execute_store(uint32_t op)
 			return;
 		}
 	}
+
+	// the queue has a single entry
+	if (STDFQ)
+		FSR &= ~FSR_QNE;
 
 	PC = nPC;
 	nPC = nPC + 4;
@@ -2560,6 +2625,9 @@ inline void sparc_base_device::execute_lddfpr(uint32_t op)
 		return;
 	}
 
+	if (fp_exception_check(false))
+		return;
+
 	if (address & 7)
 	{
 		m_trap = 1;
@@ -2612,6 +2680,9 @@ inline void sparc_base_device::execute_ldfpr(uint32_t op)
 		return;
 	}
 
+	if (fp_exception_check(false))
+		return;
+
 	if (address & 3)
 	{
 		m_trap = 1;
@@ -2650,6 +2721,9 @@ inline void sparc_base_device::execute_ldfsr(uint32_t op)
 		return;
 	}
 
+	if (fp_exception_check(false))
+		return;
+
 	if (address & 3)
 	{
 		m_trap = 1;
@@ -2666,7 +2740,9 @@ inline void sparc_base_device::execute_ldfsr(uint32_t op)
 		return;
 	}
 
-	FSR = (data & ~FSR_RESV_MASK) | FSR_VER;
+	// version, trap type and queue status are read only
+	constexpr uint32_t ro_mask = FSR_FTT_MASK | FSR_QNE;
+	FSR = (data & ~(FSR_RESV_MASK | FSR_VER_MASK | ro_mask)) | m_fsr_ver | (FSR & ro_mask);
 
 	switch (FSR & FSR_RD_MASK)
 	{
@@ -3493,6 +3569,7 @@ void sparc_base_device::select_trap()
 		m_execute_mode = 0;
 		m_error_mode = 1;
 		m_icount = 0;
+		m_error_cb(1);
 	}
 	else
 	{
@@ -3691,7 +3768,8 @@ inline void sparc_base_device::dispatch_instruction(uint32_t op)
 		switch (OP2)
 		{
 		case OP2_UNIMP: // unimp
-			logerror("unimp @ %x\n", PC);
+			m_trap = 1;
+			m_illegal_instruction = 1;
 			break;
 		case OP2_BICC: // branch on integer condition codes
 			execute_bicc(op);
@@ -3708,6 +3786,8 @@ inline void sparc_base_device::dispatch_instruction(uint32_t op)
 				m_fp_disabled = 1;
 				return;
 			}
+			if (fp_exception_check(false))
+				return;
 			execute_fbfcc(op);
 			break;
 		default:
@@ -3772,42 +3852,72 @@ bool sparcv8_device::dispatch_extra_instruction(uint32_t op)
 	}
 }
 
-void sparc_base_device::check_fdiv_zero_exception()
+void sparc_base_device::fp_sequence_error()
 {
-	m_fsr |= FSR_CEXC_DZC;
-	if (m_fsr & FSR_TEM_DZM)
+	FSR = (FSR & ~FSR_FTT_MASK) | FSR_FTT_SEQ;
+	m_trap = 1;
+	m_fp_exception = 1;
+}
+
+//-------------------------------------------------
+//  fp_exception_check - floating-point exceptions
+//  are deferred, the trap is taken by the first
+//  floating-point instruction that follows. Until
+//  the queue is emptied only the instructions
+//  needed by the trap handler can be executed.
+//-------------------------------------------------
+
+bool sparc_base_device::fp_exception_check(bool allow_in_exception_mode)
+{
+	if (m_fp_exception_pending)
 	{
-		m_fsr = (m_fsr & ~FSR_FTT_MASK) | FSR_FTT_IEEE;
-		m_fp_exception_pending = true;
-		return;
+		m_fp_exception_pending = false;
+		m_fpr_pending = 0;
+		m_pending_fpr = std::size(m_fpr);
+		FSR |= FSR_QNE;
+		m_trap = 1;
+		m_fp_exception = 1;
+		return true;
 	}
-	m_fsr |= FSR_AEXC_DZA;
+	if ((FSR & FSR_QNE) && !allow_in_exception_mode)
+	{
+		fp_sequence_error();
+		return true;
+	}
+	return false;
 }
 
 bool sparc_base_device::check_fp_exceptions()
 {
+	uint32_t cexc = 0;
 	if (softfloat_exceptionFlags & softfloat_flag_inexact)
-		m_fsr |= FSR_CEXC_NXC;
+		cexc |= FSR_CEXC_NXC;
+	if (softfloat_exceptionFlags & softfloat_flag_infinite)
+		cexc |= FSR_CEXC_DZC;
 	if (softfloat_exceptionFlags & softfloat_flag_underflow)
-		m_fsr |= FSR_CEXC_UFC;
+		cexc |= FSR_CEXC_UFC;
 	if (softfloat_exceptionFlags & softfloat_flag_overflow)
-		m_fsr |= FSR_CEXC_OFC;
+		cexc |= FSR_CEXC_OFC;
 	if (softfloat_exceptionFlags & softfloat_flag_invalid)
-		m_fsr |= FSR_CEXC_NVC;
+		cexc |= FSR_CEXC_NVC;
 
-	// accrue disabled exceptions
-	const uint32_t cexc = m_fsr & FSR_CEXC_MASK;
-	const uint32_t tem = (m_fsr & FSR_TEM_MASK) >> FSR_TEM_SHIFT;
-	m_fsr |= (~tem & cexc) << FSR_AEXC_SHIFT;
+	// every operation replaces the current exceptions and the trap type
+	FSR = (FSR & ~(FSR_CEXC_MASK | FSR_FTT_MASK)) | cexc;
 
 	// check if exception is enabled
-	if (tem & cexc)
+	const uint32_t tem = (FSR & FSR_TEM_MASK) >> FSR_TEM_SHIFT;
+	const bool trapped = tem & cexc;
+
+	// accrue disabled exceptions
+	if (!trapped || m_fpu_accrue_trapped)
+		FSR |= cexc << FSR_AEXC_SHIFT;
+
+	if (trapped)
 	{
-		m_fsr = (m_fsr & ~FSR_FTT_MASK) | FSR_FTT_IEEE;
-		m_fp_exception = 1;
-		return true;
+		FSR |= FSR_FTT_IEEE;
+		m_fp_exception_pending = true;
 	}
-	return false;
+	return trapped;
 }
 
 bool sparc_base_device::get_fpr32(uint32_t &data, const uint32_t rd)
@@ -3834,12 +3944,8 @@ bool sparc_base_device::get_fpr64(uint64_t &data, const uint32_t rd)
 bool sparc_base_device::set_fpr32(const uint32_t rd, const uint32_t data)
 {
 	m_pending_fpr = rd;
-	if (softfloat_exceptionFlags && check_fp_exceptions())
-	{
-		m_fp_exception_pending = true;
-		m_fpr[rd] = 0;
-		return true;
-	}
+	if (check_fp_exceptions())
+		return true; // the destination is not modified
 
 	m_fpr[rd] = data;
 	return false;
@@ -3848,17 +3954,24 @@ bool sparc_base_device::set_fpr32(const uint32_t rd, const uint32_t data)
 bool sparc_base_device::set_fpr64(const uint32_t rd, const uint64_t data)
 {
 	m_pending_fpr = rd;
-	if (softfloat_exceptionFlags && check_fp_exceptions())
-	{
-		m_fp_exception_pending = true;
-		m_fpr[rd] = 0;
-		m_fpr[rd + 1] = 0;
-		return true;
-	}
+	if (check_fp_exceptions())
+		return true; // the destination is not modified
 
 	m_fpr[rd]     = (uint32_t)(data >> 32);
 	m_fpr[rd + 1] = (uint32_t)data;
 	return false;
+}
+
+void sparc_base_device::set_fcc(bool equal, bool less, bool greater, bool signal)
+{
+	// the exception compare instructions also signal quiet NaNs
+	const bool unordered = !equal && !less && !greater;
+	if (unordered && signal)
+		softfloat_exceptionFlags |= softfloat_flag_invalid;
+
+	// condition codes are not modified by trapped instructions
+	if (!check_fp_exceptions())
+		FSR = (FSR & ~FSR_FCC_MASK) | (equal ? FSR_FCC_EQ : less ? FSR_FCC_LT : greater ? FSR_FCC_GT : FSR_FCC_UO);
 }
 
 //-------------------------------------------------
@@ -3868,6 +3981,11 @@ bool sparc_base_device::set_fpr64(const uint32_t rd, const uint64_t data)
 
 void sparc_base_device::complete_fp_execution(uint32_t op)
 {
+	if (fp_exception_check(false))
+		return;
+
+	m_fpq_address = PC;
+	m_fpq_insn = op;
 	softfloat_exceptionFlags = 0;
 
 	uint32_t rs1 = 0;
@@ -3889,8 +4007,7 @@ void sparc_base_device::complete_fp_execution(uint32_t op)
 		if (RD == m_pending_fpr) return;
 		if (get_fpr32(rs2, RS2)) return;
 		m_fpr_pending = 4;
-		const float32_t fs2 = float32_t{ rs2 };
-		set_fpr32(RD, f32_mul(fs2, i32_to_f32(-1)).v);
+		set_fpr32(RD, rs2 ^ 0x80000000);
 		break;
 	}
 	case FPOP_FABSS:
@@ -3898,15 +4015,7 @@ void sparc_base_device::complete_fp_execution(uint32_t op)
 		if (RD == m_pending_fpr) return;
 		if (get_fpr32(rs2, RS2)) return;
 		m_fpr_pending = 4;
-		const float32_t fs2 = float32_t{ rs2 };
-		if (f32_lt(fs2, float32_t{0}))
-		{
-			set_fpr32(RD, f32_mul(fs2, i32_to_f32(-1)).v);
-		}
-		else
-		{
-			set_fpr32(RD, rs2);
-		}
+		set_fpr32(RD, rs2 & 0x7fffffff);
 		break;
 	}
 	case FPOP_FSQRTS:
@@ -3992,12 +4101,6 @@ void sparc_base_device::complete_fp_execution(uint32_t op)
 		if (RD == m_pending_fpr) return;
 		if (get_fpr32(rs1, RS1) || get_fpr32(rs2, RS2)) return;
 		m_fpr_pending = 40;
-		if (rs2 == 0)
-		{
-			check_fdiv_zero_exception();
-			m_pending_fpr = RD;
-			break;
-		}
 		const float32_t fs1 = float32_t{ rs1 };
 		const float32_t fs2 = float32_t{ rs2 };
 		set_fpr32(RD, f32_div(fs1, fs2).v);
@@ -4008,12 +4111,6 @@ void sparc_base_device::complete_fp_execution(uint32_t op)
 		if (RD == m_pending_fpr) return;
 		if (get_fpr64(rd1, RS1_D) || get_fpr64(rd2, RS2_D)) return;
 		m_fpr_pending = 68;
-		if (rd2 == 0)
-		{
-			check_fdiv_zero_exception();
-			m_pending_fpr = RD;
-			break;
-		}
 		const float64_t fs1 = float64_t{ rd1 };
 		const float64_t fs2 = float64_t{ rd2 };
 		set_fpr64(RD_D, f64_div(fs1, fs2).v);
@@ -4059,7 +4156,7 @@ void sparc_base_device::complete_fp_execution(uint32_t op)
 		if (get_fpr32(rs2, RS2)) return;
 		m_fpr_pending = 16; // Guessed based on FITOS
 		const float32_t fs2 = float32_t{ rs2 };
-		set_fpr32(RD, f32_to_i32(fs2, softfloat_roundingMode, true));
+		set_fpr32(RD, f32_to_i32(fs2, softfloat_round_minMag, true));
 		break;
 	}
 	case FPOP_FDTOI:
@@ -4068,95 +4165,33 @@ void sparc_base_device::complete_fp_execution(uint32_t op)
 		if (get_fpr64(rd2, RS2_D)) return;
 		m_fpr_pending = 8; // Guessed based on FITOD
 		const float64_t fs2 = float64_t{ rd2 };
-		set_fpr32(RD, f64_to_i32(fs2, softfloat_roundingMode, true));
+		set_fpr32(RD, f64_to_i32(fs2, softfloat_round_minMag, true));
 		break;
 	}
 	case FPOP_FCMPS:
-	{
-		if (get_fpr32(rs1, RS1) || get_fpr32(rs2, RS2)) return;
-		m_fpr_pending = 4;
-		const float32_t fs1 = float32_t{ rs1 };
-		const float32_t fs2 = float32_t{ rs2 };
-		bool equal = f32_eq(fs1, fs2);
-		if (softfloat_exceptionFlags & softfloat_flag_invalid)
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_UO;
-		else if (equal)
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_EQ;
-		else if (f32_lt(fs1, fs2))
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_LT;
-		else
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_GT;
-		break;
-	}
-	case FPOP_FCMPD:
-	{
-		if (get_fpr64(rd1, RS1_D) || get_fpr64(rd2, RS2_D)) return;
-		m_fpr_pending = 4;
-		const float64_t fs1 = float64_t{ rd1 };
-		const float64_t fs2 = float64_t{ rd2 };
-		bool equal = f64_eq(fs1, fs2);
-		if (softfloat_exceptionFlags & softfloat_flag_invalid)
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_UO;
-		else if (equal)
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_EQ;
-		else if (f64_lt(fs1, fs2))
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_LT;
-		else
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_GT;
-		break;
-	}
 	case FPOP_FCMPES:
 	{
 		if (get_fpr32(rs1, RS1) || get_fpr32(rs2, RS2)) return;
 		m_fpr_pending = 4;
 		const float32_t fs1 = float32_t{ rs1 };
 		const float32_t fs2 = float32_t{ rs2 };
-		bool equal = f32_eq(fs1, fs2);
-		if (softfloat_exceptionFlags & softfloat_flag_invalid)
-		{
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_UO;
-			m_fsr |= FSR_CEXC_NVC;
-			if (m_fsr & FSR_TEM_NVM)
-			{
-				m_fsr = (m_fsr & ~FSR_FTT_MASK) | FSR_FTT_IEEE;
-				m_fp_exception = 1;
-				break;
-			}
-			m_fsr |= FSR_AEXC_NVA;
-		}
-		else if (equal)
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_EQ;
-		else if (f32_lt(fs1, fs2))
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_LT;
-		else
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_GT;
+		const bool equal = f32_eq(fs1, fs2);
+		const bool less = f32_lt_quiet(fs1, fs2);
+		const bool greater = f32_lt_quiet(fs2, fs1);
+		set_fcc(equal, less, greater, fpop == FPOP_FCMPES);
 		break;
 	}
+	case FPOP_FCMPD:
 	case FPOP_FCMPED:
 	{
 		if (get_fpr64(rd1, RS1_D) || get_fpr64(rd2, RS2_D)) return;
 		m_fpr_pending = 4;
 		const float64_t fs1 = float64_t{ rd1 };
 		const float64_t fs2 = float64_t{ rd2 };
-		bool equal = f64_eq(fs1, fs2);
-		if (softfloat_exceptionFlags & softfloat_flag_invalid)
-		{
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_UO;
-			m_fsr |= FSR_CEXC_NVC;
-			if (m_fsr & FSR_TEM_NVM)
-			{
-				m_fsr = (m_fsr & ~FSR_FTT_MASK) | FSR_FTT_IEEE;
-				m_fp_exception = 1;
-				break;
-			}
-			m_fsr |= FSR_AEXC_NVA;
-		}
-		else if (equal)
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_EQ;
-		else if (f64_lt(fs1, fs2))
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_LT;
-		else
-			m_fsr = (m_fsr & ~FSR_FCC_MASK) | FSR_FCC_GT;
+		const bool equal = f64_eq(fs1, fs2);
+		const bool less = f64_lt_quiet(fs1, fs2);
+		const bool greater = f64_lt_quiet(fs2, fs1);
+		set_fcc(equal, less, greater, fpop == FPOP_FCMPED);
 		break;
 	}
 	case FPOP_FSQRTX:
@@ -4173,8 +4208,8 @@ void sparc_base_device::complete_fp_execution(uint32_t op)
 	case FPOP_FCMPX:
 	case FPOP_FCMPEX:
 	default:
-		m_fsr = (m_fsr & ~FSR_FTT_MASK) | FSR_FTT_UNIMP;
-		m_fp_exception = 1;
+		FSR = (FSR & ~(FSR_CEXC_MASK | FSR_FTT_MASK)) | FSR_FTT_UNIMP;
+		m_fp_exception_pending = true;
 		break;
 	}
 
@@ -4412,20 +4447,13 @@ inline void sparc_base_device::execute_step()
 		{
 			m_fpr_pending--;
 			if (!m_fpr_pending)
-			{
 				m_pending_fpr = std::size(m_fpr);
-				if (m_fp_exception_pending)
-				{
-					m_fp_exception_pending = false;
-					m_trap = 1;
-					m_fp_exception = 1;
-					return;
-				}
-			}
 		}
 	}
 	else
 	{
+		// access exceptions are ignored for annulled instructions
+		MAE = false;
 		m_no_annul = true;
 		PC = nPC;
 		nPC = nPC + 4;
@@ -4443,6 +4471,8 @@ void sparc_base_device::reset_step()
 
 	m_reset_mode = 0;
 	m_execute_mode = 1;
+	m_fp_exception_pending = false;
+	FSR &= ~FSR_QNE;
 	m_trap = 1;
 	m_reset_trap = 1;
 }

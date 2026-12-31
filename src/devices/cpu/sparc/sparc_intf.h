@@ -24,6 +24,10 @@ public:
 	virtual ~sparc_mmu_interface() { }
 	virtual uint32_t fetch_insn(const bool supervisor, const uint32_t offset) = 0;
 	virtual void set_host(sparc_mmu_host_interface *host) = 0;
+
+	// alternate spaces outside the 0x00-0x0f range decoded by Sun machines
+	virtual uint32_t read_asi(uint8_t asi, uint32_t address, uint32_t mem_mask) { return 0; }
+	virtual void write_asi(uint8_t asi, uint32_t address, uint32_t data, uint32_t mem_mask) { }
 };
 
 #endif // MAME_CPU_SPARC_SPARC_INTF_H

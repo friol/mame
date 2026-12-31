@@ -424,6 +424,7 @@
 #define FSR_FTT_UNIMP       0x0000c000
 #define FSR_FTT_SEQ         0x00010000
 
+#define FSR_VER_MASK        0x000e0000
 #define FSR_VER             0x00020000
 
 #define FSR_NS              0x00400000

@@ -50,6 +50,9 @@ public:
 	uint32_t pc() { return m_pc; }
 	void set_mae() override { m_mae = true; }
 
+	// ERROR output, asserted when a trap is taken with traps disabled
+	auto error_cb() { return m_error_cb.bind(); }
+
 	void add_asi_desc(std::function<void (sparc_disassembler *)> f) { m_asi_desc_adder = f; }
 
 #if LOG_FCODES
@@ -121,8 +124,10 @@ protected:
 	void execute_trap();
 	virtual void update_tt() = 0;
 
-	void check_fdiv_zero_exception();
 	bool check_fp_exceptions();
+	bool fp_exception_check(bool allow_in_exception_mode);
+	void fp_sequence_error();
+	void set_fcc(bool equal, bool less, bool greater, bool signal);
 	bool get_fpr32(uint32_t &data, const uint32_t rd);
 	bool get_fpr64(uint64_t &data, const uint32_t rd);
 	bool set_fpr32(const uint32_t rd, const uint32_t data);
@@ -152,6 +157,7 @@ protected:
 #endif
 
 	optional_device<sparc_mmu_interface> m_mmu;
+	devcb_write_line m_error_cb;
 
 	// address spaces
 	address_space_config m_debugger_config;
@@ -175,6 +181,11 @@ protected:
 	// FPU registers
 	uint32_t m_fpr[32];
 	uint32_t m_fsr;
+	uint32_t m_fsr_ver;
+	bool m_fpu_stdfq_empty_trap;
+	bool m_fpu_accrue_trapped;
+	uint32_t m_fpq_address;
+	uint32_t m_fpq_insn;
 	uint8_t m_ftt;
 
 	// control/status registers
@@ -282,6 +293,15 @@ protected:
 	virtual bool execute_extra_group3(uint32_t op) override;
 	virtual bool dispatch_extra_instruction(uint32_t op) override;
 	virtual void update_tt() override;
+};
+
+class cy7c601_device : public sparcv7_device
+{
+public:
+	cy7c601_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+
+protected:
+	virtual void device_start() override ATTR_COLD;
 };
 
 class sparcv8_device : public sparc_base_device
@@ -428,6 +448,7 @@ protected:
 
 // device type definition
 DECLARE_DEVICE_TYPE(SPARCV7, sparcv7_device)
+DECLARE_DEVICE_TYPE(CY7C601, cy7c601_device)
 DECLARE_DEVICE_TYPE(SPARCV8, sparcv8_device)
 DECLARE_DEVICE_TYPE(MB86930, mb86930_device)
 
