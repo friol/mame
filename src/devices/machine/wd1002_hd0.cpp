@@ -52,7 +52,7 @@ wd1002_hd0_device::wd1002_hd0_device(const machine_config &mconfig, device_type 
 	: device_t(mconfig, type, tag, owner, clock)
 	, m_ptr(0)
 	, m_hdc(*this, "hdc")
-	, m_hdd(*this, "hdc:0")
+	, m_hdd(*this, "hdc:%u", 0U)
 	, m_intrq_cb(*this)
 	, m_sector_bytes(BUFFER_SIZE)
 	, m_read_busy(false)
@@ -82,15 +82,27 @@ void wd1002_hd0_device::device_start()
 
 void wd1002_hd0_device::device_reset()
 {
-	m_hdc->drdy_w(m_hdd->exists() ? 1 : 0);          // drive ready once its CHD is mounted
 	m_hdc->sc_w(1);                                  // seek complete (heads at a known track)
 	m_ptr = 0;
 	m_read_busy = false;
-	// the buffer-full point follows the drive's sector size (128/256/512), the same
+	select_drive(0);
+}
+
+
+void wd1002_hd0_device::select_drive(uint8_t sdh)
+{
+	// selects without a fitted drive find no READY; select 3 is not a rigid drive
+	unsigned const drive = (sdh & SDH_DRIVE) >> 3;
+	harddisk_image_device *const hdd = (drive < m_hdd.size()) ? m_hdd[drive].target() : nullptr;
+	bool const ready = hdd && hdd->exists();
+
+	m_hdc->drdy_w(ready ? 1 : 0);
+
+	// the buffer-full point follows the drive's sector size (128/256/512/1024), the same
 	// size the WD1010 transfers; this is what lets one board serve 256-byte machines
 	// (TRS-80, EM-II rigid) and 512-byte ones (Kaypro) without a rebuild.
-	m_sector_bytes = (m_hdd->exists() && m_hdd->get_info().sectorbytes <= BUFFER_SIZE)
-		? m_hdd->get_info().sectorbytes : BUFFER_SIZE;
+	m_sector_bytes = (ready && hdd->get_info().sectorbytes <= BUFFER_SIZE)
+		? hdd->get_info().sectorbytes : BUFFER_SIZE;
 }
 
 
@@ -122,8 +134,7 @@ void wd1002_hd0_device::write(offs_t offset, uint8_t data)
 	if (offset == 6) // SDH: head select feeds the WD1010 via head_w
 	{
 		m_hdc->head_w(data & SDH_HEAD);
-		// only drive 0 is fitted; the other drive selects find no READY
-		m_hdc->drdy_w((!(data & SDH_DRIVE) && m_hdd->exists()) ? 1 : 0);
+		select_drive(data);
 	}
 	if (offset == 7) // command
 	{

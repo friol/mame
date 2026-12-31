@@ -53,7 +53,7 @@ private:
 	uint32_t floppy_seclen() const; // selected floppy sector length from SDH bits 6-5 (256/512/1024/128)
 
 	required_device<wd2797_device> m_fdc;
-	required_device_array<floppy_connector, 2> m_floppy; // two 5.25" drives (A: and B:)
+	optional_device_array<floppy_connector, 2> m_floppy; // two 5.25" drives (A: and B:) by default
 
 	// task-file shadow needed for the floppy path (the base keeps the rigid copy)
 	uint8_t m_secno, m_cyllo, m_cylhi, m_sdh, m_secnt;

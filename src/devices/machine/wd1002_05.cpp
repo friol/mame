@@ -230,7 +230,7 @@ uint32_t wd1002_05_device::floppy_seclen() const
 
 void wd1002_05_device::f_select(int drive, int head)
 {
-	floppy_image_device *const fd = m_floppy[drive]->get_device();
+	floppy_image_device *const fd = m_floppy[drive] ? m_floppy[drive]->get_device() : nullptr;
 	m_fdc->set_floppy(fd);
 	m_fdc->dden_w(0); // DDEN low = double density (MFM); the EM-II boot disk is MFM throughout
 	if (fd)

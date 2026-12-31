@@ -543,7 +543,10 @@ TIMER_CALLBACK_MEMBER(duart_base_device::duart_timer_callback)
 	{
 		// assert OP3 counter ready
 		if ((OPCR & 0xc) == 0x4)
+		{
 			OPR |= 0x8;
+			write_outport(OPR ^ 0xff);
+		}
 
 		// Counter mode
 		set_ISR_bits(INT_COUNTER_READY);
@@ -739,6 +742,13 @@ uint8_t duart_base_device::read(offs_t offset)
 			// Reset the timer
 			half_period = 0;
 		}
+		else if ((OPCR & 0xc) == 0x4)
+		{
+			// restarting the counter also negates the OP3 counter ready output: Oberon on
+			// the Ceres-1 needs a new edge every time, but never issues a stop command
+			OPR &= ~0x8;
+			write_outport(OPR ^ 0xff);
+		}
 
 		int count = std::max(CTR.w.l, uint16_t(1));
 		start_ct(count);
@@ -754,7 +764,10 @@ uint8_t duart_base_device::read(offs_t offset)
 
 			// clear OP3 counter ready
 			if ((OPCR & 0xc) == 0x4)
+			{
 				OPR &= ~0x8;
+				write_outport(OPR ^ 0xff);
+			}
 		}
 
 		clear_ISR_bits(INT_COUNTER_READY);
@@ -1658,11 +1671,19 @@ void duart_channel::write_chan_reg(int reg, uint8_t data)
 
 	case 0x01: /* CSR */
 		CSR = data;
-		tx_baud_rate = m_uart->calc_baud(m_ch, false, data & 0xf);
-		rx_baud_rate = m_uart->calc_baud(m_ch, true, (data>>4) & 0xf);
-		//printf("%s ch %d CSR %02x Tx baud %d Rx baud %d\n", tag(), m_ch, data, tx_baud_rate, rx_baud_rate);
-		set_rcv_rate(rx_baud_rate);
-		set_tra_rate(tx_baud_rate);
+
+		// a transfer in progress is only disturbed if the rate actually changes (this
+		// is also called for writes to ACR, which may just reprogram the counter)
+		if (int const rate = m_uart->calc_baud(m_ch, true, (data>>4) & 0xf); rate != rx_baud_rate)
+		{
+			rx_baud_rate = rate;
+			set_rcv_rate(rx_baud_rate);
+		}
+		if (int const rate = m_uart->calc_baud(m_ch, false, data & 0xf); rate != tx_baud_rate)
+		{
+			tx_baud_rate = rate;
+			set_tra_rate(tx_baud_rate);
+		}
 		break;
 
 	case 0x02: /* CR */

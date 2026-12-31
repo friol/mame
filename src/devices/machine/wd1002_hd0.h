@@ -67,12 +67,13 @@ protected:
 private:
 	void intrq_w(int state);      // WD1010 INTRQ, forwarded to the host callback
 	void bcr_w(int state);        // WD1010 buffer-counter reset: rewind the pointer
+	void select_drive(uint8_t sdh); // apply the SDH drive select to READY and the sector size
 
 	required_device<wd1010_device> m_hdc;
-	required_device<harddisk_image_device> m_hdd; // the fixed drive (its CHD may or may not be mounted)
+	optional_device_array<harddisk_image_device, 3> m_hdd; // fixed drives (only drive 0 by default; a CHD may or may not be mounted)
 	devcb_write_line m_intrq_cb;
 
-	uint16_t m_sector_bytes; // sector size taken from the mounted drive (128/256/512)
+	uint16_t m_sector_bytes; // sector size taken from the selected drive (128/256/512/1024)
 	bool m_read_busy;        // a READ SECTOR is in progress: report BSY until the WD1010 completes it
 };
 
