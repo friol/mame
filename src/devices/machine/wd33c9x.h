@@ -71,6 +71,7 @@ private:
 	uint16_t m_scsi_state;
 	uint8_t m_mode;
 	uint8_t m_xfr_phase;
+	bool m_req_reported;
 
 	void load_transfer_count();
 	bool decrement_transfer_count();

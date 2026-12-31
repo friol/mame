@@ -310,6 +310,21 @@ void nscsi_full_device::step(bool timeout)
 			m_data_buffer_id = SBUF_MAIN;
 			m_data_buffer_pos = 0;
 			m_scsi_state = TARGET_WAIT_CMD_BYTE;
+			if((m_scsi_cmdsize > 0 && m_scsi_cmdbuf[0] == SM_EXTENDED_MESSAGE) ||
+				(m_scsi_cmdsize > 1 && (m_scsi_cmdbuf[0] & 0x80) && m_scsi_cmdbuf[1] == SM_EXTENDED_MESSAGE)) {
+				// No extended message is supported, e.g. synchronous or wide negotiation.
+				// SCSI-2 6.6.14 wants a MESSAGE REJECT before going on with the command.
+				m_resume_state = m_scsi_state;
+				m_resume_phase = S_PHASE_COMMAND;
+				m_resume_buffer_id = m_data_buffer_id;
+				m_resume_buffer_pos = m_data_buffer_pos;
+				m_resume_cmdsize = 0;
+				std::fill(std::begin(m_resume_cmdbuf), std::end(m_resume_cmdbuf), 0);
+				m_scsi_state = TARGET_MSG_REJECT_SENT;
+				m_scsi_bus->ctrl_w(m_scsi_refid, S_PHASE_MSG_IN, S_PHASE_MASK);
+				target_send_byte(SM_MESSAGE_REJECT);
+				break;
+			}
 			m_scsi_bus->ctrl_w(m_scsi_refid, S_PHASE_COMMAND, S_PHASE_MASK);
 		}
 		target_recv_byte();

@@ -369,6 +369,7 @@ wd33c9x_base_device::wd33c9x_base_device(const machine_config &mconfig, device_t
 	, m_scsi_state{ IDLE }
 	, m_mode{ MODE_D }
 	, m_xfr_phase{ 0 }
+	, m_req_reported{ false }
 	, m_transfer_count{ 0 }
 	, m_data_fifo{ 0 }
 	, m_data_fifo_pos{ 0 }
@@ -398,6 +399,7 @@ void wd33c9x_base_device::device_start()
 	save_item(NAME(m_mode));
 	save_item(NAME(m_scsi_state));
 	save_item(NAME(m_xfr_phase));
+	save_item(NAME(m_req_reported));
 	save_item(NAME(m_transfer_count));
 	save_item(NAME(m_data_fifo));
 	save_item(NAME(m_data_fifo_pos));
@@ -429,6 +431,7 @@ void wd33c9x_base_device::device_reset()
 	set_scsi_state(IDLE);
 	m_mode = MODE_D;
 	m_xfr_phase = 0;
+	m_req_reported = false;
 	m_transfer_count = 0;
 	data_fifo_reset();
 	irq_fifo_reset();
@@ -920,6 +923,12 @@ void wd33c9x_base_device::step(bool timeout)
 			  (timeout) ? "timeout" : "change"
 			  );
 
+	// each REQ is reported to the host only once, either by the status of the
+	// command that was in progress or by a Service Required interrupt
+	if (!(ctrl & S_REQ)) {
+		m_req_reported = false;
+	}
+
 	if (m_mode == MODE_I) {
 		if (ctrl & S_BSY) {
 			if (ctrl & S_REQ) {
@@ -930,6 +939,9 @@ void wd33c9x_base_device::step(bool timeout)
 					// after Negate ACK; latch the new phase and raise a Service Required
 					// IRQ (0x88 | phase) instead of faulting against a stale m_xfr_phase.
 					m_xfr_phase = xfr_phase;
+					if (m_req_reported)
+						break;
+					m_req_reported = true;
 					irq_fifo_push(SCSI_STATUS_REQ | m_xfr_phase);
 					if (!(m_regs[AUXILIARY_STATUS] & AUXILIARY_STATUS_INT))
 						update_irq();
@@ -1197,6 +1209,7 @@ void wd33c9x_base_device::step(bool timeout)
 			set_scsi_state(FINISHED);
 			irq_fifo_push(SCSI_STATUS_SELECT_SUCCESS);
 			if (ctrl & S_REQ) {
+				m_req_reported = true;
 				irq_fifo_push(SCSI_STATUS_REQ | m_xfr_phase);
 			}
 		} else {
@@ -1233,6 +1246,7 @@ void wd33c9x_base_device::step(bool timeout)
 				(m_xfr_phase == S_PHASE_DATA_OUT && data_fifo_empty()))) {
 				m_regs[COMMAND_PHASE] = COMMAND_PHASE_TRANSFER_COUNT;
 				set_scsi_state(FINISHED);
+				m_req_reported = true;
 				irq_fifo_push(SCSI_STATUS_UNEXPECTED_PHASE | m_xfr_phase);
 				step(false);
 				break;
@@ -1322,6 +1336,16 @@ void wd33c9x_base_device::step(bool timeout)
 			switch ((m_xfr_phase << 3) | xfr_phase) {
 			case ((S_PHASE_MSG_OUT << 3) | S_PHASE_MSG_OUT):
 			case ((S_PHASE_COMMAND << 3) | S_PHASE_COMMAND):
+				if (!sat && cc == COMMAND_CC_TRANSFER_INFO && !m_transfer_count && data_fifo_empty()) {
+					// the count is exhausted but the target wants more bytes of the same phase
+					next_state = FINISHED;
+					m_req_reported = true;
+					irq_fifo_push(SCSI_STATUS_TRANSFER_SUCCESS | xfr_phase);
+				} else {
+					next_state = INIT_XFR;
+				}
+				break;
+
 			case ((S_PHASE_MSG_IN  << 3) | S_PHASE_MSG_IN):
 				next_state = INIT_XFR;
 				break;
@@ -1342,6 +1366,7 @@ void wd33c9x_base_device::step(bool timeout)
 						else {
 							scsi_status = SCSI_STATUS_TRANSFER_SUCCESS;
 						}
+						m_req_reported = true;
 						irq_fifo_push(scsi_status | m_xfr_phase);
 					}
 				}
@@ -1404,6 +1429,7 @@ void wd33c9x_base_device::step(bool timeout)
 				}
 				else if (cc == COMMAND_CC_TRANSFER_INFO) {
 					next_state = FINISHED;
+					m_req_reported = true;
 					irq_fifo_push(SCSI_STATUS_TRANSFER_SUCCESS | xfr_phase);
 				}
 				else {
@@ -1417,6 +1443,7 @@ void wd33c9x_base_device::step(bool timeout)
 				// the transfer finishes. Report the new phase to the initiator.
 				// CDR-52 sends MESSAGE REJECT this way during Linux SDTR negotiation.
 				LOGMASKED(LOG_ERRORS, "Unexpected phase %s -> %s\n", phase_strings[m_xfr_phase], phase_strings[xfr_phase]);
+				m_req_reported = true;
 				if (!sat && cc == COMMAND_CC_TRANSFER_INFO && !m_transfer_count && data_fifo_empty())
 					irq_fifo_push(SCSI_STATUS_TRANSFER_SUCCESS | xfr_phase);
 				else
