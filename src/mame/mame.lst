@@ -19316,6 +19316,9 @@ vsc
 @source:force/miniforce.cpp
 miniforce
 
+@source:fortune/fs3216.cpp
+fs3216
+
 @source:fujitsu/fm7.cpp
 fm11
 fm16beta
@@ -44342,9 +44345,6 @@ flashgun
 
 @source:skeleton/flashvga2.cpp
 ruletamag
-
-@source:skeleton/fs3216.cpp
-fs3216
 
 @source:skeleton/ft68m.cpp
 ft68m
