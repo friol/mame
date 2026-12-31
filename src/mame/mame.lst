@@ -44801,9 +44801,6 @@ sk101bl
 @source:skeleton/slsstars.cpp
 slsstars
 
-@source:skeleton/solbourne.cpp
-sols5e
-
 @source:skeleton/squale.cpp
 squale
 
@@ -45510,6 +45507,9 @@ streetsm1
 streetsmj
 streetsmw
 streetsmwbl
+
+@source:solbourne/solbourne.cpp
+sols5e
 
 @source:sony/betacam.cpp
 uvw1200
