@@ -30,7 +30,7 @@
 
     TODO:
     - audio
-    - 3D graphics, see impact.cpp
+    - some 3D graphics functions, see impact_ge.cpp
     - second processor
     - parallel port and power button
     - ethernet traffic is untested

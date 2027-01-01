@@ -15,10 +15,12 @@
     IRIX 6.4 kernel and X server.
 
     TODO:
-    - the geometry engine is not emulated: its microcode can be loaded and
-      read back, but does not run, so OpenGL and IRIS GL do not work
-    - texture memory, Z buffer, blending, dithering and double buffering
-    - context switches do not save or restore anything
+    - the microcode of the geometry engine can be loaded and read back, but does
+      not run: the commands of OpenGL and IRIS GL are interpreted directly, see
+      impact_ge.cpp
+    - texture memory (SSI and MXI boards); without it the library applies the
+      textures in software
+    - OpenGL pixel transfers
     - only one display timing (1280x1024 at 60Hz)
     - line patterns have not been verified
 
@@ -26,6 +28,8 @@
 
 #include "emu.h"
 #include "impact.h"
+
+#include "impact_ge.h"
 
 #include "sgi_nic.h"
 
@@ -41,7 +45,7 @@
 #define LOG_UNKNOWN (1U << 6)
 #define LOG_INT     (1U << 7)
 
-#define VERBOSE 0
+#define VERBOSE (0)
 #include "logmacro.h"
 
 namespace {
@@ -100,11 +104,22 @@ private:
 	};
 
 	static constexpr unsigned CONTEXT_WORDS = 63;
+	static constexpr unsigned GE_RAM_SIZE = 0x1000;
 
 	enum interrupt_mask : u32
 	{
+		INT_SWAP    = 0x0000'0400,
 		INT_SAVE    = 0x0008'0000,
 		INT_RESTORE = 0x1000'0000,
+	};
+
+	struct fifo
+	{
+		u32 header;
+		u32 target; // command that a data block belongs to
+		u32 count;
+		u32 data[64];
+		u32 block[3]; // entry of a register list
 	};
 
 	void map(address_map &map) ATTR_COLD;
@@ -128,6 +143,9 @@ private:
 	void restore_w(offs_t offset, u64 data, u64 mem_mask);
 	void token_w(unsigned port, u32 data);
 	void command(u32 command, unsigned count, u32 const *data);
+	void block_w(fifo &f, u32 data);
+	void ge_reg_w(u32 reg, u32 data, u32 address);
+	void ge_return(u32 address, s32 index, u32 mode);
 	void re_w(unsigned reg, u32 data);
 	void re_exec(unsigned reg);
 
@@ -158,7 +176,7 @@ private:
 	void interrupt(u32 status);
 	void update_int();
 	void vblank_w(int state);
-	rgb_t decode(u32 mode, u32 pixel) const;
+	rgb_t decode(u32 mode, u32 pixel, bool second) const;
 	template <typename T> void windows(u16 table, int y, rectangle const &cliprect, T &&draw) const;
 	void draw_cursor(bitmap_rgb32 &bitmap, rectangle const &cliprect);
 	u32 screen_update(screen_device &screen, bitmap_rgb32 &bitmap, rectangle const &cliprect);
@@ -182,16 +200,36 @@ private:
 	u32 m_ge_address;
 	s32 m_ge_pointer;
 	bool m_ge_reading;
+	std::unique_ptr<u32[]> m_ge_ram;
+	u32 m_ge_return;
 
-	struct fifo
-	{
-		u32 header;
-		u32 count;
-		u32 data[64];
-	};
 	fifo m_fifo[2];
 
 	u32 m_re[0x200];
+
+	// state that belongs to a graphics context
+	void context_switch(u32 id);
+	u32 *ge_state() { return reinterpret_cast<u32 *>(&m_ge.get_state()); }
+	unsigned window_id(int x, int y) const;
+	unsigned context_window(impact_ge::target const &t) const;
+	void gl_command(u32 header, unsigned count, u32 const *data);
+
+	// external memory of the geometry engine, with the contexts; the supervisor
+	// moves them to main memory when there are more than fit
+	static constexpr unsigned ERAM_SIZE = 0x10000;
+	static constexpr unsigned CONTEXT_SIZE = 0x1832;
+	static constexpr u32 CONTEXT_VALID = 0x4d41'4d45;
+	std::unique_ptr<u32[]> m_eram;
+	u32 m_eram_data[0x400]; // on its way from main memory
+	u64 m_eram_table;       // destination of the next copy to main memory
+	u32 m_eram_offset;
+	u32 m_context_id;
+	u32 m_pending_result;
+	u32 m_pending_valid;
+	fifo m_pending_command;
+	u32 m_context_window; // window identifier, all ones when not known
+	impact_ge m_ge;
+	u32 m_context_word[CONTEXT_WORDS];
 
 	// character state
 	int m_char_x;
@@ -239,6 +277,7 @@ private:
 	std::unique_ptr<u32[]> m_main;
 	std::unique_ptr<u32[]> m_overlay;
 	std::unique_ptr<u32[]> m_aux;
+	std::unique_ptr<u32[]> m_depth;
 };
 
 sgi_impact_device::sgi_impact_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock)
@@ -263,7 +302,7 @@ void sgi_impact_device::map(address_map &map)
 	map(0x020000, 0x0203ff).rw(FUNC(sgi_impact_device::status_r), FUNC(sgi_impact_device::status_w));
 	map(0x020400, 0x0207ff).w(FUNC(sgi_impact_device::cfifo_w<0>));
 	map(0x02c000, 0x02c7ff).r(FUNC(sgi_impact_device::re_r));
-	map(0x028004, 0x028007).lr32(NAME([] () { return 2; })); // geometry engine revision
+	map(0x028004, 0x028007).lr32(NAME([this] () { return m_ge_return; })); // the microcode leaves its revision here
 	map(0x050000, 0x057fff).rw(FUNC(sgi_impact_device::hq_ucode_r), FUNC(sgi_impact_device::hq_ucode_w));
 	map(0x058040, 0x058047).w(FUNC(sgi_impact_device::ge_w));
 	map(0x058380, 0x0583a7).lr32(NAME([this] (offs_t offset) { return u32(m_dma_table[offset >> 1] >> (BIT(offset, 0) ? 0 : 32)); }));
@@ -293,9 +332,18 @@ void sgi_impact_device::device_start()
 	m_cmap = make_unique_clear<u32[]>(0x2000);
 	m_hq_ucode = make_unique_clear<u32[]>(0x8000 / 4);
 	m_ge_ucode = make_unique_clear<u32[]>(GE_UCODE_SIZE);
+	m_ge_ram = make_unique_clear<u32[]>(GE_RAM_SIZE);
+	m_eram = make_unique_clear<u32[]>(ERAM_SIZE);
+	std::fill(std::begin(m_eram_data), std::end(m_eram_data), 0);
+	m_eram_table = 0;
+	m_eram_offset = 0;
+	m_context_id = 0;
+	m_context_window = ~0U;
+	std::fill(std::begin(m_context_word), std::end(m_context_word), 0);
 	m_main = make_unique_clear<u32[]>(FB_WIDTH * FB_HEIGHT);
 	m_overlay = make_unique_clear<u32[]>(FB_WIDTH * FB_HEIGHT);
 	m_aux = make_unique_clear<u32[]>(FB_WIDTH * FB_HEIGHT);
+	m_depth = make_unique_clear<u32[]>(FB_WIDTH * FB_HEIGHT);
 
 	std::fill(std::begin(m_hq), std::end(m_hq), 0);
 	std::fill(std::begin(m_dma), std::end(m_dma), 0);
@@ -323,9 +371,19 @@ void sgi_impact_device::device_start()
 	save_pointer(NAME(m_main), FB_WIDTH * FB_HEIGHT);
 	save_pointer(NAME(m_overlay), FB_WIDTH * FB_HEIGHT);
 	save_pointer(NAME(m_aux), FB_WIDTH * FB_HEIGHT);
+	save_pointer(NAME(m_depth), FB_WIDTH * FB_HEIGHT);
 	save_item(STRUCT_MEMBER(m_fifo, header));
+	save_item(STRUCT_MEMBER(m_fifo, target));
 	save_item(STRUCT_MEMBER(m_fifo, count));
 	save_item(STRUCT_MEMBER(m_fifo, data));
+	save_item(STRUCT_MEMBER(m_fifo, block));
+	save_item(NAME(m_pending_result));
+	save_item(NAME(m_pending_valid));
+	save_item(NAME(m_pending_command.header));
+	save_item(NAME(m_pending_command.target));
+	save_item(NAME(m_pending_command.count));
+	save_item(NAME(m_pending_command.data));
+	save_item(NAME(m_pending_command.block));
 	save_item(NAME(m_widget));
 	save_item(NAME(m_hq));
 	save_item(NAME(m_int_status));
@@ -337,6 +395,16 @@ void sgi_impact_device::device_start()
 	save_item(NAME(m_ge_address));
 	save_item(NAME(m_ge_pointer));
 	save_item(NAME(m_ge_reading));
+	save_pointer(NAME(m_ge_ram), GE_RAM_SIZE);
+	save_item(NAME(m_context_id));
+	save_pointer(NAME(m_eram), ERAM_SIZE);
+	save_item(NAME(m_eram_data));
+	save_item(NAME(m_eram_table));
+	save_item(NAME(m_eram_offset));
+	save_item(NAME(m_context_window));
+	save_pointer(ge_state(), "m_ge_state", impact_ge::STATE_WORDS);
+	save_item(NAME(m_context_word));
+	save_item(NAME(m_ge_return));
 	save_item(NAME(m_re));
 	save_item(NAME(m_char_x));
 	save_item(NAME(m_char_y));
@@ -369,7 +437,7 @@ void sgi_impact_device::device_reset()
 {
 	std::fill(std::begin(m_widget), std::end(m_widget), 0);
 	for (fifo &f : m_fifo)
-		f.header = f.count = 0;
+		f.header = f.target = f.count = 0;
 
 	m_int_status = 0;
 	m_int_enable = 0;
@@ -377,9 +445,13 @@ void sgi_impact_device::device_reset()
 	m_int_state = false;
 	m_flags = 0;
 	m_restore = 0;
+	m_pending_result = 0;
+	m_pending_valid = 0;
+	m_pending_command = fifo{ };
 	m_ge_address = 0;
 	m_ge_pointer = 0;
 	m_ge_reading = false;
+	m_ge_return = 2;
 	m_image_active = false;
 	m_cmap_control = 0;
 	m_xmap_index = 0;
@@ -492,7 +564,8 @@ u32 sgi_impact_device::status_r(offs_t offset)
 	{
 	case 0x000:
 		return 0x12 | (m_screen->vblank() ? 0x0008'0000 : 0);
-	case 0x008: // command fifo levels
+	case 0x008: // command fifo levels, the commands are executed at once
+		return m_flags & ~0xff;
 	case 0x010: // flags set by the command stream
 		return m_flags;
 	case 0x100: // display control bus fifo level
@@ -587,9 +660,70 @@ template <unsigned Port> void sgi_impact_device::cfifo_w(offs_t offset, u64 data
 }
 
 // request a context save, there is no state to transfer to the host
+// The microcode copies its state to host memory and back. Here the state is
+// kept by the device, under the address that the host gives for each context.
+// The identifier of a context is its address in the memory of the geometry
+// engine. The layout that is used here is different from the real one.
+void sgi_impact_device::context_switch(u32 id)
+{
+	static_assert(std::size(decltype(m_re){}) + GE_RAM_SIZE + impact_ge::SAVE_WORDS + sizeof(fifo) / 4 + 3 <= CONTEXT_SIZE);
+
+	if (id != m_context_id)
+	{
+		if (m_context_id + CONTEXT_SIZE <= ERAM_SIZE)
+		{
+			u32 *data = &m_eram[m_context_id];
+
+			*data++ = CONTEXT_VALID;
+			data = std::copy_n(m_re, std::size(m_re), data);
+			data = std::copy_n(m_ge_ram.get(), GE_RAM_SIZE, data);
+			m_ge.save(data);
+			data += impact_ge::SAVE_WORDS;
+			*data++ = m_pending_result;
+			*data++ = m_pending_valid;
+			std::copy_n(reinterpret_cast<u32 const *>(&m_pending_command), sizeof(fifo) / 4, data);
+		}
+		if (id + CONTEXT_SIZE <= ERAM_SIZE && m_eram[id] == CONTEXT_VALID)
+		{
+			u32 const *data = &m_eram[id + 1];
+
+			std::copy_n(data, std::size(m_re), m_re);
+			data += std::size(m_re);
+			std::copy_n(data, GE_RAM_SIZE, m_ge_ram.get());
+			data += GE_RAM_SIZE;
+			m_ge.load(data);
+			data += impact_ge::SAVE_WORDS;
+			m_pending_result = *data++;
+			m_pending_valid = *data++;
+			std::copy_n(data, sizeof(fifo) / 4, reinterpret_cast<u32 *>(&m_pending_command));
+		}
+		else
+		{
+			impact_ge::reset(m_ge.get_state());
+			m_pending_valid = 0;
+			m_pending_command.header = 0;
+		}
+		m_context_id = id;
+	}
+	m_context_window = ~0U;
+	m_ge_return = m_pending_result;
+	m_flags = (m_flags & ~4) | m_pending_valid;
+	m_fifo[0] = m_pending_command;
+
+	m_re[RE_XYWIN] = m_context_word[2];
+	m_re[RE_SCISSOR_X] = m_context_word[11];
+	m_re[RE_SCISSOR_Y] = m_context_word[12];
+}
+
 void sgi_impact_device::context_w(u32 data)
 {
 	LOGMASKED(LOG_INT, "context save %08x\n", data);
+
+	// the switch can happen in the middle of a command, or of a read
+	m_pending_result = m_ge_return;
+	m_pending_valid = m_flags & 4;
+	m_pending_command = m_fifo[0];
+	m_fifo[0].header = 0;
 
 	m_restore = CONTEXT_WORDS;
 	interrupt(INT_SAVE);
@@ -604,11 +738,13 @@ void sgi_impact_device::restore_w(offs_t offset, u64 data, u64 mem_mask)
 		return;
 	}
 
-	unsigned const words = (ACCESSING_BITS_32_63 ? 1 : 0) + (ACCESSING_BITS_0_31 ? 1 : 0);
-	m_restore -= std::min(m_restore, words);
+	if (ACCESSING_BITS_32_63)
+		m_context_word[CONTEXT_WORDS - m_restore--] = data >> 32;
+	if (ACCESSING_BITS_0_31 && m_restore)
+		m_context_word[CONTEXT_WORDS - m_restore--] = u32(data);
 	if (!m_restore)
 	{
-		LOGMASKED(LOG_INT, "context restored\n");
+		context_switch(m_context_word[0]);
 		interrupt(INT_RESTORE);
 	}
 }
@@ -625,15 +761,188 @@ void sgi_impact_device::token_w(unsigned port, u32 data)
 		f.header = data;
 		f.count = 0;
 	}
+	else if (BIT(f.header, 31))
+		block_w(f, data);
 	else if (f.count < std::size(f.data))
 		f.data[f.count++] = data;
 
-	if (f.count >= ((f.header & 0xff) + 3) >> 2)
+	// data blocks can start in the middle of a word
+	u32 const length = BIT(f.header, 31) ? (f.header & 0xfffff) + BIT(f.header, 22, 2) : f.header & 0xff;
+
+	if (f.count >= (length + 3) >> 2)
 	{
 		u32 const header = f.header;
 
+		if (BIT(header, 31))
+		{
+			f.header = 0;
+			return;
+		}
+		f.target = header >> 8 & 0x7fff;
+
 		f.header = 0;
-		command(header >> 8, f.count, f.data);
+		if (f.target < 0x100 && f.target != 0x7c && f.target != 0x7f && f.target != 0xa1 && f.target != 0xa2)
+			gl_command(header, f.count, f.data);
+		else
+			command(header >> 8, f.count, f.data);
+	}
+}
+
+// data blocks follow the command that they belong to
+void sgi_impact_device::block_w(fifo &f, u32 data)
+{
+	unsigned const index = f.count++;
+
+	switch (f.target)
+	{
+	case 0x7c: // registers with their copies in memory
+		f.block[index % 3] = data;
+		if (index % 3 == 2)
+			ge_reg_w(f.block[0], f.block[1], f.block[2]);
+		break;
+	case 0x7f: // registers
+		if (!(index & 1))
+			f.block[0] = data;
+		else
+			ge_reg_w(f.block[0], data, ~0U);
+		break;
+	case 0x82: // tables of the microcode
+		// the library loads this one only when it initializes a context
+		if (index == 2 && data == 0x944)
+			impact_ge::reset(m_ge.get_state());
+		break;
+	case 0x94:
+		m_ge.bitmap(index, data, BIT(f.header, 22, 2));
+		break;
+	default:
+		break;
+	}
+}
+
+void sgi_impact_device::ge_reg_w(u32 reg, u32 data, u32 address)
+{
+	LOGMASKED(LOG_FIFO, "ge reg %08x = %08x address %04x\n", reg, data, address);
+
+	if (address < GE_RAM_SIZE)
+		m_ge_ram[address] = data;
+	if ((reg & 0xffff) < 0x200)
+		re_w(reg & 0x1ff, data);
+}
+
+void sgi_impact_device::ge_return(u32 address, s32 index, u32 mode)
+{
+	m_ge_return = m_ge_ram[address & (GE_RAM_SIZE - 1)];
+	m_ge.read(address, m_ge_return);
+	m_flags |= 0x0000'0004;
+
+	LOGMASKED(LOG_FIFO, "ge return %x,%d,%x = %08x\n", address, index, mode, m_ge_return);
+}
+
+// identifier of the window at a position, in the main planes
+unsigned sgi_impact_device::window_id(int x, int y) const
+{
+	rectangle const area(x, x, y, y);
+	unsigned result = 0;
+
+	windows(m_vc3_reg[4], y, area,
+		[&result] (unsigned did, int start, int end)
+		{
+			if (start < end)
+				result = did;
+		});
+
+	return result;
+}
+
+// identifier of the window of a context, from one of its visible pixels
+unsigned sgi_impact_device::context_window(impact_ge::target const &t) const
+{
+	for (unsigned step = 16; step; step = (step > 1) ? 1 : 0)
+		for (int y = std::max(t.top, 0); y <= t.bottom; y += step)
+			for (int x = std::max(t.left, 0); x <= t.right; x += step)
+				if (!t.hidden(x, y))
+					return window_id(x, y);
+
+	return 0;
+}
+
+// commands for the microcode of the geometry engine
+void sgi_impact_device::gl_command(u32 header, unsigned count, u32 const *data)
+{
+	rectangle const &screen = m_screen->visible_area();
+	u32 const command = header >> 8 & 0xff;
+	impact_ge::target t;
+
+	t.color = m_main.get();
+	t.depth = m_depth.get();
+	t.pitch = FB_WIDTH;
+	t.origin_x = s16(m_re[RE_XYWIN]);
+	t.origin_y = screen.bottom() - s16(m_re[RE_XYWIN] >> 16);
+	t.left = screen.left();
+	t.right = screen.right();
+	t.top = screen.top();
+	t.bottom = screen.bottom();
+
+	// the supervisor supplies up to four rectangles with the context, each of
+	// them is either the visible area or an area that is covered
+	u32 const mode = m_context_word[3];
+	t.clips = 0;
+	for (unsigned i = 0; i < 4; i++)
+	{
+		if (!BIT(mode, i))
+			continue;
+
+		u32 const x = m_context_word[11 - i * 2], y = m_context_word[12 - i * 2];
+		int const left = s16(x >> 16), right = s16(x);
+		int const top = screen.bottom() - s16(y), bottom = screen.bottom() - s16(y >> 16);
+
+		if (BIT(mode, 4 + i))
+		{
+			t.left = std::max(t.left, left);
+			t.right = std::min(t.right, right);
+			t.top = std::max(t.top, top);
+			t.bottom = std::min(t.bottom, bottom);
+		}
+		else
+			t.clip[t.clips++] = { left, right, top, bottom };
+	}
+
+	// when that does not suffice, the window system marks the visible area
+	t.id = BIT(m_context_word[4], 5) ? m_aux.get() : nullptr;
+	t.id_mask = 7 << 3;
+	t.id_value = BIT(m_context_word[4], 2, 3) << 3;
+	t.mask[0] = m_re[RE_COLORMASKLSBSA];
+	t.mask[1] = m_re[RE_COLORMASKLSBSB];
+	t.format = ci_format() ? 0 : !t.mask[1] ? 4 : (t.mask[0] == 0x4000'7fff) ? 7 : 5;
+
+	if (m_context_window >= 32)
+		m_context_window = context_window(t);
+	t.visible = BIT(m_xmap_buffer[0], m_context_window);
+
+	if (m_ge.command(t, command, header, count, data))
+		return;
+
+	switch (command)
+	{
+	case 0xfb: // copy data from main memory to a context
+		for (unsigned i = 0; i < std::min<unsigned>(data[1], std::size(m_eram_data)); i++)
+			m_eram[(data[0] + i) & (ERAM_SIZE - 1)] = m_eram_data[i];
+		break;
+	case 0xfc: // copy a context to main memory
+		if (m_space && m_eram_table)
+			for (unsigned i = 0; i < std::min(data[1], ERAM_SIZE); i++)
+				m_space->write_dword(dma_address(m_eram_table, m_eram_offset + i * 4), m_eram[(data[0] + i) & (ERAM_SIZE - 1)]);
+		m_eram_table = 0;
+		break;
+	case 0xfd: // length of the data that follows
+		break;
+	case 0x37: // end of a frame
+		m_flags |= 0x0000'0401;
+		interrupt(INT_SWAP);
+		break;
+	default:
+		LOGMASKED(LOG_UNKNOWN, "unknown gl command %08x count %d data %08x %08x\n", header, count, count ? data[0] : 0, count > 1 ? data[1] : 0);
+		break;
 	}
 }
 
@@ -663,6 +972,17 @@ void sgi_impact_device::command(u32 command, unsigned count, u32 const *data)
 			m_dma_table[(command - 0x820) >> 1] = u64(data[0]) << 32 | data[1];
 		if (command == 0x80b && count > 0)
 			dma(data[0]);
+		return;
+	}
+	if (command == 0xa1 && count == 1)
+	{
+		m_ge_return = m_ge.current(data[0], ci_format());
+		m_flags |= 0x0000'0004;
+		return;
+	}
+	if (command == 0xa2 && count == 3)
+	{
+		ge_return(data[0], data[1], data[2]);
 		return;
 	}
 	if (command == 0xe04)
@@ -779,7 +1099,7 @@ void sgi_impact_device::pixel(int x, int y, u32 color)
 		}
 	}
 
-	u32 const mask = m_re[RE_COLORMASKLSBSB];
+	u32 const mask = (plane() == m_aux.get()) ? m_re[RE_COLORMASKMSBS] : m_re[RE_COLORMASKLSBSB];
 	mem = (dst & mask) | (old & ~mask);
 }
 
@@ -970,6 +1290,20 @@ void sgi_impact_device::dma(u32 control)
 	if (!BIT(control, 0) || !m_space || !table)
 		return;
 
+	// memory of the geometry engine
+	if (BIT(control, 1, 2) == 2)
+	{
+		if (BIT(control, 3))
+		{
+			m_eram_table = table;
+			m_eram_offset = offset;
+		}
+		else
+			for (unsigned i = 0; i < std::min<unsigned>(width / 4, std::size(m_eram_data)); i++)
+				m_eram_data[i] = m_space->read_dword(dma_address(table, offset + i * 4));
+		return;
+	}
+
 	for (unsigned i = 0; i < lines; i++)
 	{
 		u32 const line = offset + i * m_dma[4];
@@ -1129,7 +1463,9 @@ void sgi_impact_device::dcb_w(offs_t offset, u32 data, u32 mem_mask)
 		break;
 
 	case 0x2000:
-		if (crs == 0)
+		if (crs == 0 && size == 1)
+			m_vc3_index = value;
+		else if (crs == 0)
 			vc3_w(value);
 		else if (crs == 1)
 			vc3_reg_w(m_vc3_index, value);
@@ -1167,6 +1503,8 @@ void sgi_impact_device::vc3_w(u32 data)
 
 void sgi_impact_device::vc3_reg_w(unsigned reg, u16 data)
 {
+	m_context_window = ~0U;
+
 	if (reg != 7)
 		LOGMASKED(LOG_VC3, "vc3 %02x = %04x (%s)\n", reg, data, machine().describe_context());
 
@@ -1191,7 +1529,9 @@ void sgi_impact_device::xmap_w(unsigned crs, u32 data, unsigned size)
 			m_xmap_config = (m_xmap_config & ~(0xffU << shift)) | (data & 0xff) << shift;
 		}
 		break;
-	case 3: m_xmap_buffer[BIT(m_xmap_index, 2)] = data; break;
+	case 3: // buffer that is displayed for each window identifier
+		m_xmap_buffer[BIT(m_xmap_index, 2)] = data;
+		break;
 	case 4: m_xmap_main[BIT(m_xmap_index, 2, 5)] = data; break;
 	case 5: m_xmap_overlay[BIT(m_xmap_index, 2, 3)] = data; break;
 	case 6: m_xmap_timing[BIT(m_xmap_index, 2, 4)] = data; break;
@@ -1223,7 +1563,7 @@ void sgi_impact_device::dac_w(unsigned crs, u32 data, unsigned size)
 }
 
 // convert a pixel using the format and colour map selected by a display mode
-rgb_t sgi_impact_device::decode(u32 mode, u32 pixel) const
+rgb_t sgi_impact_device::decode(u32 mode, u32 pixel, bool second) const
 {
 	u32 const *const cmap = &m_cmap[(mode << 3) & 0x1f00];
 
@@ -1235,9 +1575,13 @@ rgb_t sgi_impact_device::decode(u32 mode, u32 pixel) const
 		return rgb_t(u8(pixel), u8(pixel >> 8), u8(pixel >> 16));
 	case 0x05: // 12 bit true colour
 	case 0x15:
+		if (second)
+			pixel >>= 12;
 		return rgb_t(pal4bit(pixel), pal4bit(pixel >> 4), pal4bit(pixel >> 8));
 	case 0x07: // 15 bit true colour
 	case 0x17:
+		if (second)
+			pixel >>= 15;
 		return rgb_t(pal5bit(pixel), pal5bit(pixel >> 5), pal5bit(pixel >> 10));
 	default: // 12 bit colour index
 		return m_cmap[((mode << 3) & 0x1000) | (pixel & 0xfff)];
@@ -1287,7 +1631,7 @@ u32 sgi_impact_device::screen_update(screen_device &screen, bitmap_rgb32 &bitmap
 				else
 				{
 					for (; x < end; x++)
-						dst[x] = decode(mode, src[x]);
+						dst[x] = decode(mode, src[x], BIT(m_xmap_buffer[0], did));
 				}
 			});
 
