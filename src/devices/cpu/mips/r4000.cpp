@@ -11,7 +11,7 @@
  * current features of the mips3 device at this time. Key differences bewteen
  * this implementation and mips3 include:
  *
- *   - only supports MIPS R4000/R4400 and QED R4600
+ *   - only supports MIPS R4000/R4400/R10000 and QED R4600/R5000
  *   - no dynamic recompilation
  *   - reworked address translation logic, including 64-bit modes
  *   - reworked softfloat3-based floating point
@@ -92,6 +92,7 @@ DEFINE_DEVICE_TYPE(R4000, r4000_device, "r4000", "MIPS R4000")
 DEFINE_DEVICE_TYPE(R4400, r4400_device, "r4400", "MIPS R4400")
 DEFINE_DEVICE_TYPE(R4600, r4600_device, "r4600", "QED R4600")
 DEFINE_DEVICE_TYPE(R5000, r5000_device, "r5000", "MIPS R5000")
+DEFINE_DEVICE_TYPE(R10000, r10000_device, "r10000", "MIPS R10000")
 
 u32 const r5000_device::s_fcc_masks[8] = { (1U << 23), (1U << 25), (1U << 26), (1U << 27), (1U << 28), (1U << 29), (1U << 30), (1U << 31) };
 u32 const r5000_device::s_fcc_shifts[8] = { 23, 25, 26, 27, 28, 29, 30, 31 };
@@ -103,6 +104,11 @@ r4000_base_device::r4000_base_device(machine_config const &mconfig, device_type 
 	, m_hilo_cycles{ m32, m64, d32, d64 }
 	, m_r{}
 	, m_cp0{}
+	, m_tlb_size(48)
+	, m_va_mask(0x0000'00ff'ffff'ffff)
+	, m_pa_mask(0x0000'000f'ffff'ffff)
+	, m_remap_start(~u64(0))
+	, m_remap_cb(*this)
 	, m_timer_interrupt_disabled(timer_interrupt_disabled)
 	, m_f{}
 	, m_fcr0(fcr)
@@ -191,6 +197,12 @@ void r4000_base_device::device_start()
 
 	set_icountptr(m_icount);
 
+	m_remap_cb.resolve();
+
+	page_flush();
+	m_page_swizzle = R4000_ENDIAN_LE_BE(0, 7);
+	m_page_notifier = space(AS_PROGRAM).add_change_notifier([this] (read_or_write mode) { page_flush(); });
+
 	m_hard_reset = true;
 
 	m_cp0_timer = timer_alloc(FUNC(r4000_base_device::cp0_timer_callback), this);
@@ -204,8 +216,32 @@ void r4000_base_device::device_start()
 
 	R4000_ENDIAN_LE_BE(accessors(m_le), accessors(m_be));
 
-	if (SCACHE)
+	if (m_scache_tag)
 		save_pointer(NAME(m_scache_tag), m_scache_tag_size);
+
+	save_item(NAME(m_hilo_delay));
+	save_item(NAME(m_pc));
+	save_item(NAME(m_r));
+	save_item(NAME(m_hi));
+	save_item(NAME(m_lo));
+	save_item(NAME(m_branch_state));
+	save_item(NAME(m_cp0));
+	save_item(NAME(m_cp0_timer_zero));
+	save_item(NAME(m_cp0_random_zero));
+	save_item(NAME(m_hard_reset));
+	save_item(NAME(m_ll_active));
+	save_item(NAME(m_bus_error));
+	save_item(NAME(m_frame_mask));
+	save_item(NAME(m_timer_interrupt_disabled));
+	save_item(STRUCT_MEMBER(m_tlb, mask));
+	save_item(STRUCT_MEMBER(m_tlb, vpn));
+	save_item(STRUCT_MEMBER(m_tlb, pfn));
+	save_item(STRUCT_MEMBER(m_tlb, low_bit));
+	save_item(NAME(m_tlb_mru));
+	save_item(NAME(m_f));
+	save_item(NAME(m_fcr31));
+	save_pointer(NAME(m_icache_tag), 0x100U << config_ic);
+	save_pointer(NAME(m_icache_data), (0x1000U << config_ic) >> 2);
 }
 
 void r4000_base_device::device_reset()
@@ -233,14 +269,17 @@ void r4000_base_device::device_reset()
 	m_hard_reset = false;
 	m_ll_active = false;
 	m_bus_error = false;
+	m_frame_mask = 0;
 
 	m_cp0[CP0_Cause] = 0;
 
 	m_cp0[CP0_WatchLo] = 0;
 	m_cp0[CP0_WatchHi] = 0;
 
+	page_flush();
+
 	// initialize tlb mru index with identity mapping
-	for (unsigned i = 0; i < std::size(m_tlb); i++)
+	for (unsigned i = 0; i < m_tlb_size; i++)
 	{
 		m_tlb_mru[TR_READ][i] = i;
 		m_tlb_mru[TR_WRITE][i] = i;
@@ -291,54 +330,7 @@ std::unique_ptr<util::disasm_interface> r4000_base_device::create_disassembler()
 	return std::make_unique<mips3_disassembler>();
 }
 
-void r4000_base_device::execute_run()
-{
-	while (m_icount > 0)
-	{
-		debugger_instruction_hook(m_pc);
 
-		fetch(m_pc,
-			[this](u32 const op)
-			{
-				// check interrupts
-				if ((CAUSE & SR & CAUSE_IP) && (SR & SR_IE) && !(SR & (SR_EXL | SR_ERL)))
-					cpu_exception(EXCEPTION_INT);
-				else
-					cpu_execute(op);
-
-				// zero register zero
-				m_r[0] = 0;
-			});
-
-		// update pc and branch state
-		switch (m_branch_state & STATE)
-		{
-		case NONE:
-			m_pc += 4;
-			break;
-
-		case BRANCH:
-			m_pc = m_branch_state & TARGET;
-			m_branch_state = NONE;
-			break;
-
-		case DELAY:
-			m_pc += 4;
-			m_branch_state = (m_branch_state & TARGET) | BRANCH;
-			break;
-
-		case NULLIFY:
-			m_pc += 8;
-			m_branch_state = NONE;
-			break;
-		}
-
-		if (m_hilo_delay)
-			m_hilo_delay--;
-
-		m_icount--;
-	}
-}
 
 void r4000_base_device::execute_set_input(int inputnum, int state)
 {
@@ -348,7 +340,7 @@ void r4000_base_device::execute_set_input(int inputnum, int state)
 		m_cp0[CP0_Cause] &= ~(CAUSE_IPEX0 << inputnum);
 }
 
-void r4000_base_device::cpu_execute(u32 const op)
+inline ATTR_FORCE_INLINE void r4000_base_device::cpu_execute(u32 const op)
 {
 	switch (op >> 26)
 	{
@@ -1060,6 +1052,62 @@ void r4000_base_device::cpu_execute(u32 const op)
 	}
 }
 
+void r4000_base_device::execute_run()
+{
+	while (m_icount > 0)
+	{
+		debugger_instruction_hook(m_pc);
+
+		u32 op;
+		page_entry const &page = page_lookup(TR_FETCH, m_pc);
+		bool const direct = !ICACHE && page.tag == ((m_pc & ~u64(0xffc)) | page_mode()) && page.ptr;
+		if (direct)
+			op = *host_address<u32>(page.ptr, m_pc);
+
+		if (direct || fetch(m_pc, op))
+		{
+			// check interrupts
+			if ((CAUSE & SR & CAUSE_IP) && (SR & SR_IE) && !(SR & (SR_EXL | SR_ERL))) [[unlikely]]
+				cpu_exception(EXCEPTION_INT);
+			else
+				cpu_execute(op);
+
+			// zero register zero
+			m_r[0] = 0;
+		}
+
+		// update pc and branch state
+		if (m_branch_state == NONE) [[likely]]
+			m_pc += 4;
+		else switch (m_branch_state & STATE)
+		{
+		case NONE:
+			m_pc += 4;
+			break;
+
+		case BRANCH:
+			m_pc = m_branch_state & TARGET;
+			m_branch_state = NONE;
+			break;
+
+		case DELAY:
+			m_pc += 4;
+			m_branch_state = (m_branch_state & TARGET) | BRANCH;
+			break;
+
+		case NULLIFY:
+			m_pc += 8;
+			m_branch_state = NONE;
+			break;
+		}
+
+		if (m_hilo_delay)
+			m_hilo_delay--;
+
+		m_icount--;
+	}
+}
+
 void r4000_base_device::handle_reserved_instruction(u32 const op)
 {
 	// Unhandled operation codes cause reserved instruction
@@ -1353,6 +1401,8 @@ void r4000_base_device::cp0_execute(u32 const op)
 	{
 	case 0x00: // MFC0
 		m_r[RTREG] = s32(cp0_get(RDREG));
+		if (RDREG == 25)
+			cp0_pc(op, false);
 		break;
 	case 0x01: // DMFC0
 		// ε Operation codes marked with epsilon are valid when the
@@ -1369,7 +1419,10 @@ void r4000_base_device::cp0_execute(u32 const op)
 		break;
 
 	case 0x04: // MTC0
-		cp0_set(RDREG, s64(s32(m_r[RTREG])));
+		if (RDREG == 25)
+			cp0_pc(op, true);
+		else
+			cp0_set(RDREG, s64(s32(m_r[RTREG])));
 		break;
 	case 0x05: // DMTC0
 		// ε Operation codes marked with epsilon are valid when the
@@ -1478,11 +1531,11 @@ u64 r4000_base_device::cp0_get(unsigned const reg)
 		{
 			u8 const wired = m_cp0[CP0_Wired] & 0x3f;
 
-			if (wired < std::size(m_tlb))
+			if (wired < m_tlb_size)
 				// counts down from the upper bound, restarted by reset and Wired writes
-				return ((std::size(m_tlb) - 1) - (total_cycles() - m_cp0_random_zero) % (std::size(m_tlb) - wired)) & 0x3f;
+				return ((m_tlb_size - 1) - (total_cycles() - m_cp0_random_zero) % (m_tlb_size - wired)) & 0x3f;
 			else
-				return std::size(m_tlb) - 1;
+				return m_tlb_size - 1;
 		}
 		break;
 
@@ -1499,10 +1552,10 @@ void r4000_base_device::cp0_set(unsigned const reg, u64 const data)
 		m_cp0[CP0_Index] = data & 0x3f;
 		break;
 	case CP0_EntryLo0:
-		m_cp0[CP0_EntryLo0] = data & (EL_PFN | EL_C | EL_D | EL_V | EL_G);
+		m_cp0[CP0_EntryLo0] = data & (pfn_mask() | EL_C | EL_D | EL_V | EL_G);
 		break;
 	case CP0_EntryLo1:
-		m_cp0[CP0_EntryLo1] = data & (EL_PFN | EL_C | EL_D | EL_V | EL_G);
+		m_cp0[CP0_EntryLo1] = data & (pfn_mask() | EL_C | EL_D | EL_V | EL_G);
 		break;
 	case CP0_Context:
 		m_cp0[CP0_Context] = data & ~0xf;
@@ -1522,7 +1575,9 @@ void r4000_base_device::cp0_set(unsigned const reg, u64 const data)
 		cp0_update_timer();
 		break;
 	case CP0_EntryHi:
-		m_cp0[CP0_EntryHi] = data & (EH_R | EH_VPN2_64 | EH_ASID);
+		if ((m_cp0[CP0_EntryHi] ^ data) & EH_ASID)
+			page_flush();
+		m_cp0[CP0_EntryHi] = data & (EH_R | vpn2_mask_64() | EH_ASID);
 		break;
 	case CP0_Compare:
 		m_cp0[CP0_Compare] = u32(data);
@@ -1567,6 +1622,7 @@ void r4000_base_device::cp0_set(unsigned const reg, u64 const data)
 		break;
 	case CP0_WatchLo:
 		m_cp0[CP0_WatchLo] = data & ~0x4;
+		page_flush();
 		break;
 	case CP0_WatchHi:
 		m_cp0[CP0_WatchHi] = data & 0xf;
@@ -1596,11 +1652,13 @@ void r4000_base_device::cp0_tlbr()
 {
 	u8 const index = m_cp0[CP0_Index] & 0x3f;
 
-	if (index < std::size(m_tlb))
+	if (index < m_tlb_size)
 	{
 		tlb_entry const &entry = m_tlb[index];
 
 		m_cp0[CP0_PageMask] = entry.mask;
+		if ((m_cp0[CP0_EntryHi] ^ entry.vpn) & EH_ASID)
+			page_flush();
 		m_cp0[CP0_EntryHi] = entry.vpn;
 		u64 const global = (entry.vpn & EH_G) ? EL_G : 0x0;
 		m_cp0[CP0_EntryLo0] = entry.pfn[0] | global;
@@ -1610,16 +1668,20 @@ void r4000_base_device::cp0_tlbr()
 
 void r4000_base_device::cp0_tlbwi(u8 const index)
 {
-	if (index < std::size(m_tlb))
+	if (index < m_tlb_size)
 	{
 		tlb_entry &entry = m_tlb[index];
 
+		// discard translations using the previous contents
+		u64 const length = (entry.mask | 0x1fff) + 1;
+		page_flush(entry.vpn & EH_VPN2_64 & ~(length - 1), length);
+
 		entry.mask = m_cp0[CP0_PageMask];
-		entry.vpn = m_cp0[CP0_EntryHi] & EH_WM;
+		entry.vpn = m_cp0[CP0_EntryHi] & EH_WM & (EH_R | m_va_mask);
 		if ((m_cp0[CP0_EntryLo0] & EL_G) && (m_cp0[CP0_EntryLo1] & EL_G))
 			entry.vpn |= EH_G;
-		entry.pfn[0] = m_cp0[CP0_EntryLo0] & EL_WM;
-		entry.pfn[1] = m_cp0[CP0_EntryLo1] & EL_WM;
+		entry.pfn[0] = m_cp0[CP0_EntryLo0] & ((pfn_mask() & ~m_frame_mask) | EL_C | EL_D | EL_V);
+		entry.pfn[1] = m_cp0[CP0_EntryLo1] & ((pfn_mask() & ~m_frame_mask) | EL_C | EL_D | EL_V);
 
 		entry.low_bit = std::bit_width((entry.mask >> 1) | 0xfff);
 
@@ -1640,11 +1702,11 @@ void r4000_base_device::cp0_tlbwr()
 void r4000_base_device::cp0_tlbp()
 {
 	m_cp0[CP0_Index] = 0x80000000;
-	for (u8 index = 0; index < std::size(m_tlb); index++)
+	for (u8 index = 0; index < m_tlb_size; index++)
 	{
 		tlb_entry const &entry = m_tlb[index];
 
-		u64 const mask = (cp0_64() ? EH_R | (EH_VPN2_64 & ~entry.mask) : (EH_VPN2_32 & ~entry.mask))
+		u64 const mask = (cp0_64() ? EH_R | (vpn2_mask_64() & ~entry.mask) : (EH_VPN2_32 & ~entry.mask))
 			| ((entry.vpn & EH_G) ? 0 : EH_ASID);
 
 		if ((entry.vpn & mask) == (m_cp0[CP0_EntryHi] & mask))
@@ -1738,6 +1800,17 @@ void r5000_device::cp1_execute(u32 const op)
 	case 0x11: // COP1
 	switch ((op >> 21) & 0x1f)
 	{
+		case 0x08: // BC
+			// MIPS IV adds a condition code field to the branch instructions
+			{
+				bool const taken = BIT(m_fcr31, s_fcc_shifts[(op >> 18) & 7]) == BIT(op, 16);
+
+				if (taken)
+					m_branch_state = ADDR(m_pc + 4, s32(s16(op)) << 2) | DELAY;
+				else if (BIT(op, 17)) // BC1FL, BC1TL
+					m_branch_state = NULLIFY;
+			}
+			return;
 		case 0x10: // S
 		{
 			switch (op & 0x3f)
@@ -1778,7 +1851,7 @@ void r5000_device::cp1_execute(u32 const op)
 				return;
 			case 0x30: // C.F.S (false)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
-					m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+					m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				return;
 			case 0x31: // C.UN.S (unordered)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
@@ -1786,63 +1859,63 @@ void r5000_device::cp1_execute(u32 const op)
 					// detect unordered
 					f32_eq(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) });
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x32: // C.EQ.S (equal)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_eq(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x33: // C.UEQ.S (unordered equal)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_eq(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x34: // C.OLT.S (less than)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_lt(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x35: // C.ULT.S (unordered less than)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_lt(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x36: // C.OLE.S (less than or equal)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_le(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x37: // C.ULE.S (unordered less than or equal)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_le(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 
@@ -1852,7 +1925,7 @@ void r5000_device::cp1_execute(u32 const op)
 					// detect unordered
 					f32_eq(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) });
 
-					m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+					m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -1869,20 +1942,20 @@ void r5000_device::cp1_execute(u32 const op)
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7] | FCR31_CV;
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7] | FCR31_CV;
 						cpu_exception(EXCEPTION_FPE);
 					}
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x3a: // C.SEQ.S (signalling equal)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_eq(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -1895,9 +1968,9 @@ void r5000_device::cp1_execute(u32 const op)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_eq(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -1910,9 +1983,9 @@ void r5000_device::cp1_execute(u32 const op)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_lt(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -1925,9 +1998,9 @@ void r5000_device::cp1_execute(u32 const op)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_lt(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -1940,9 +2013,9 @@ void r5000_device::cp1_execute(u32 const op)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_le(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -1955,9 +2028,9 @@ void r5000_device::cp1_execute(u32 const op)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f32_le(float32_t{ u32(m_f[FSREG]) }, float32_t{ u32(m_f[FTREG]) }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -1968,7 +2041,7 @@ void r5000_device::cp1_execute(u32 const op)
 				return;
 			}
 		}
-		[[fallthrough]];
+		break;
 		case 0x11: // D
 			switch (op & 0x3f)
 			{
@@ -2008,7 +2081,7 @@ void r5000_device::cp1_execute(u32 const op)
 				return;
 			case 0x30: // C.F.D (false)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
-					m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+					m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				return;
 			case 0x31: // C.UN.D (unordered)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
@@ -2016,63 +2089,63 @@ void r5000_device::cp1_execute(u32 const op)
 					// detect unordered
 					f64_eq(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] });
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x32: // C.EQ.D (equal)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_eq(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x33: // C.UEQ.D (unordered equal)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_eq(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x34: // C.OLT.D (less than)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_lt(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x35: // C.ULT.D (unordered less than)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_lt(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x36: // C.OLE.D (less than or equal)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_le(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x37: // C.ULE.D (unordered less than or equal)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_le(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 
@@ -2082,7 +2155,7 @@ void r5000_device::cp1_execute(u32 const op)
 					// detect unordered
 					f64_eq(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] });
 
-					m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+					m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -2099,20 +2172,20 @@ void r5000_device::cp1_execute(u32 const op)
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7] | FCR31_CV;
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7] | FCR31_CV;
 						cpu_exception(EXCEPTION_FPE);
 					}
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 				}
 				return;
 			case 0x3a: // C.SEQ.D (signalling equal)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_eq(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -2125,9 +2198,9 @@ void r5000_device::cp1_execute(u32 const op)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_eq(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -2140,9 +2213,9 @@ void r5000_device::cp1_execute(u32 const op)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_lt(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -2155,9 +2228,9 @@ void r5000_device::cp1_execute(u32 const op)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_lt(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -2170,9 +2243,9 @@ void r5000_device::cp1_execute(u32 const op)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_le(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -2185,9 +2258,9 @@ void r5000_device::cp1_execute(u32 const op)
 				if ((SR & SR_FR) || !(op & ODD_REGS))
 				{
 					if (f64_le(float64_t{ m_f[FSREG] }, float64_t{ m_f[FTREG] }) || (softfloat_exceptionFlags & softfloat_flag_invalid))
-						m_fcr31 |= s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 |= s_fcc_masks[(op >> 8) & 7];
 					else
-						m_fcr31 &= ~s_fcc_masks[(op >> 18) & 7];
+						m_fcr31 &= ~s_fcc_masks[(op >> 8) & 7];
 
 					if (softfloat_exceptionFlags & softfloat_flag_invalid)
 					{
@@ -2197,10 +2270,12 @@ void r5000_device::cp1_execute(u32 const op)
 				}
 				return;
 			}
-			return;
+			break;
 		}
+		break;
 	}
 
+	// everything else is common with the R4000
 	r4000_base_device::cp1_execute(op);
 }
 
@@ -3548,6 +3623,7 @@ r4000_base_device::translate_result r4000_base_device::translate(int intention, 
 	 */
 
 	bool extended = false;
+	u64 const va_high = ~m_va_mask;
 
 	switch (SR & (SR_KSU | SR_ERL | SR_EXL))
 	{
@@ -3556,7 +3632,7 @@ r4000_base_device::translate_result r4000_base_device::translate(int intention, 
 		if (SR & SR_UX)
 		{
 			// 64-bit user mode
-			if (address & 0xffff'ff00'0000'0000)
+			if (address & va_high)
 				return ERROR; // exception
 			else
 				extended = true; // xuseg
@@ -3576,8 +3652,8 @@ r4000_base_device::translate_result r4000_base_device::translate(int intention, 
 		if (SR & SR_SX)
 		{
 			// 64-bit supervisor mode
-			if (address & 0xffff'ff00'0000'0000)
-				if ((address & 0xffff'ff00'0000'0000) == 0x4000'0000'0000'0000)
+			if (address & va_high)
+				if ((address & va_high) == 0x4000'0000'0000'0000)
 					extended = true; // xsseg
 				else
 					if ((address & 0xffff'ffff'e000'0000) == 0xffff'ffff'c000'0000)
@@ -3609,20 +3685,20 @@ r4000_base_device::translate_result r4000_base_device::translate(int intention, 
 		if (SR & SR_KX)
 		{
 			// 64-bit kernel mode
-			if (address & 0xffff'ff00'0000'0000)
-				if ((address & 0xffff'ff00'0000'0000) == 0x4000'0000'0000'0000)
+			if (address & va_high)
+				if ((address & va_high) == 0x4000'0000'0000'0000)
 					extended = true; // xksseg
 				else
 					if ((address & 0xc000'0000'0000'0000) == 0x8000'0000'0000'0000)
 					{
-						address &= 0x0000'000f'ffff'ffff; // xkphys
+						address &= m_pa_mask; // xkphys
 
 						// FIXME: caching depends on top three bits
 						return CACHED;
 					}
 					else
-						if ((address & 0xffff'ff00'0000'0000) == 0xc000'0000'0000'0000)
-							if ((address & 0x0000'00ff'8000'0000) == 0x0000'00ff'8000'0000)
+						if ((address & va_high) == 0xc000'0000'0000'0000)
+							if ((address & m_va_mask & ~u64(0x7fff'ffff)) == (m_va_mask & ~u64(0x7fff'ffff)))
 								return ERROR; // exception
 							else
 								extended = true; // xkseg
@@ -3664,7 +3740,7 @@ r4000_base_device::translate_result r4000_base_device::translate(int intention, 
 	}
 
 	// address needs translation, using a combination of VPN2 and ASID
-	u64 const key = (address & (extended ? (EH_R | EH_VPN2_64) : EH_VPN2_32)) | (m_cp0[CP0_EntryHi] & EH_ASID);
+	u64 const key = (address & (extended ? (EH_R | vpn2_mask_64()) : EH_VPN2_32)) | (m_cp0[CP0_EntryHi] & EH_ASID);
 
 	unsigned *mru = m_tlb_mru[intention];
 	if (VERBOSE & LOG_STATS)
@@ -3672,13 +3748,13 @@ r4000_base_device::translate_result r4000_base_device::translate(int intention, 
 
 	bool invalid = false;
 	bool modify = false;
-	for (unsigned i = 0; i < std::size(m_tlb); i++)
+	for (unsigned i = 0; i < m_tlb_size; i++)
 	{
 		unsigned const index = mru[i];
 		tlb_entry const &entry = m_tlb[index];
 
 		// test vpn and asid
-		u64 const mask = (extended ? EH_R | (EH_VPN2_64 & ~entry.mask) : (EH_VPN2_32 & ~entry.mask))
+		u64 const mask = (extended ? EH_R | (vpn2_mask_64() & ~entry.mask) : (EH_VPN2_32 & ~entry.mask))
 			| ((entry.vpn & EH_G) ? 0 : EH_ASID);
 
 		if ((entry.vpn & mask) != (key & mask))
@@ -3733,7 +3809,11 @@ r4000_base_device::translate_result r4000_base_device::translate(int intention, 
 		m_cp0[CP0_BadVAddr] = address;
 		m_cp0[CP0_EntryHi] = key;
 		m_cp0[CP0_Context] = (m_cp0[CP0_Context] & CONTEXT_PTEBASE) | ((address >> 9) & CONTEXT_BADVPN2);
-		m_cp0[CP0_XContext] = (m_cp0[CP0_XContext] & XCONTEXT_PTEBASE) | ((address >> 31) & XCONTEXT_R) | ((address >> 9) & XCONTEXT_BADVPN2);
+
+		// the region follows the virtual page number, which depends on the virtual address size
+		u64 const badvpn2 = (m_va_mask >> 9) & ~u64(0xf);
+		unsigned const region = std::bit_width(badvpn2);
+		m_cp0[CP0_XContext] = (m_cp0[CP0_XContext] & (~u64(0) << (region + 2))) | ((address >> 62) << region) | ((address >> 9) & badvpn2);
 
 		if (invalid || modify || (SR & SR_EXL))
 			cpu_exception(modify ? EXCEPTION_MOD : (intention == TR_WRITE) ? EXCEPTION_TLBS : EXCEPTION_TLBL);
@@ -3775,8 +3855,69 @@ template <typename T> void r4000_base_device::accessors(T &m)
 	write_qword = [&m](offs_t offset, u64 data, u64 mem_mask) { m.write_qword(offset, data, mem_mask); };
 }
 
+r4000_base_device::translate_result r4000_base_device::page_translate(int intention, u64 &address)
+{
+	page_entry &page = m_page[intention][(address >> 12) % PAGE_ENTRIES];
+	u64 const tag = (address & ~u64(0xfff)) | page_mode();
+
+	if (page.tag == tag)
+	{
+		address = page.base | (address & 0xfff);
+		return page.result;
+	}
+
+	translate_result const result = translate(intention, false, address);
+
+	// every access must be checked while a watchpoint is enabled
+	if (result != ERROR && result != MISS && !(m_cp0[CP0_WatchLo] & (WATCHLO_R | WATCHLO_W)))
+	{
+		page.tag = tag;
+		page.base = address & ~u64(0xfff);
+		page.result = result;
+
+		// use host memory if it covers the entire page
+		offs_t const start = physical_address(page.base);
+		auto const host =
+			[this, intention](offs_t offset)
+			{
+				return static_cast<u8 *>((intention == TR_WRITE) ? space(AS_PROGRAM).get_write_ptr(offset) : space(AS_PROGRAM).get_read_ptr(offset));
+			};
+		page.ptr = host(start);
+		if (page.ptr && host(start + 0xff8) != page.ptr + 0xff8)
+			page.ptr = nullptr;
+	}
+
+	return result;
+}
+
+void r4000_base_device::page_flush()
+{
+	for (auto &pages : m_page)
+		for (page_entry &page : pages)
+			page.tag = 0;
+}
+
+void r4000_base_device::page_flush(u64 const address, u64 const length)
+{
+	if ((length >> 12) < PAGE_ENTRIES)
+	{
+		for (u64 page = address >> 12; page < (address + length) >> 12; page++)
+			for (auto &pages : m_page)
+				pages[page % PAGE_ENTRIES].tag = 0;
+	}
+	else
+		page_flush();
+}
+
 template <typename T, bool Aligned, typename U> std::enable_if_t<std::is_convertible<U, std::function<void(T)>>::value, bool> r4000_base_device::load(u64 address, U &&apply)
 {
+	page_entry const &page = page_lookup(TR_READ, address);
+	if (page.tag == ((address & ~u64(Aligned ? (0x1000 - sizeof(T)) : 0xfff)) | page_mode()) && page.ptr && !m_bus_error)
+	{
+		apply(*host_address<T>(page.ptr, address));
+		return true;
+	}
+
 	// alignment error
 	if (Aligned && (address & (sizeof(T) - 1)))
 	{
@@ -3784,7 +3925,7 @@ template <typename T, bool Aligned, typename U> std::enable_if_t<std::is_convert
 		return false;
 	}
 
-	translate_result const t = translate(TR_READ, false, address);
+	translate_result const t = page_translate(TR_READ, address);
 
 	// address error
 	if (t == ERROR)
@@ -3819,10 +3960,10 @@ template <typename T, bool Aligned, typename U> std::enable_if_t<std::is_convert
 	T value = 0;
 	switch (sizeof(T))
 	{
-	case 1: value = T(read_byte(address)); break;
-	case 2: value = T(read_word(address)); break;
-	case 4: value = T(read_dword(address)); break;
-	case 8: value = T(read_qword(address)); break;
+	case 1: value = T(read_byte(physical_address(address))); break;
+	case 2: value = T(read_word(physical_address(address))); break;
+	case 4: value = T(read_dword(physical_address(address))); break;
+	case 8: value = T(read_qword(physical_address(address))); break;
 	}
 
 	if (m_bus_error)
@@ -3847,7 +3988,7 @@ template <typename T, typename U> std::enable_if_t<std::is_convertible<U, std::f
 		return false;
 	}
 
-	translate_result const t = translate(TR_READ, false, address);
+	translate_result const t = page_translate(TR_READ, address);
 
 	// address error
 	if (t == ERROR)
@@ -3876,8 +4017,8 @@ template <typename T, typename U> std::enable_if_t<std::is_convertible<U, std::f
 
 	switch (sizeof(T))
 	{
-	case 4: apply(address, T(read_dword(address))); break;
-	case 8: apply(address, T(read_qword(address))); break;
+	case 4: apply(address, T(read_dword(physical_address(address)))); break;
+	case 8: apply(address, T(read_qword(physical_address(address)))); break;
 	}
 
 	return true;
@@ -3885,6 +4026,14 @@ template <typename T, typename U> std::enable_if_t<std::is_convertible<U, std::f
 
 template <typename T, bool Aligned, typename U> std::enable_if_t<std::is_convertible<U, T>::value, bool> r4000_base_device::store(u64 address, U data, T mem_mask)
 {
+	page_entry const &page = page_lookup(TR_WRITE, address);
+	if (page.tag == ((address & ~u64(Aligned ? (0x1000 - sizeof(T)) : 0xfff)) | page_mode()) && page.ptr)
+	{
+		T &target = *host_address<T>(page.ptr, address);
+		target = (target & ~mem_mask) | (T(data) & mem_mask);
+		return true;
+	}
+
 	// alignment error
 	if (Aligned && (address & (sizeof(T) - 1)))
 	{
@@ -3892,7 +4041,7 @@ template <typename T, bool Aligned, typename U> std::enable_if_t<std::is_convert
 		return false;
 	}
 
-	translate_result const t = translate(TR_WRITE, false, address);
+	translate_result const t = page_translate(TR_WRITE, address);
 
 	// address error
 	if (t == ERROR)
@@ -3925,16 +4074,16 @@ template <typename T, bool Aligned, typename U> std::enable_if_t<std::is_convert
 
 	switch (sizeof(T))
 	{
-	case 1: write_byte(address, T(data)); break;
-	case 2: write_word(address, T(data), mem_mask); break;
-	case 4: write_dword(address, T(data), mem_mask); break;
-	case 8: write_qword(address, T(data), mem_mask); break;
+	case 1: write_byte(physical_address(address), T(data)); break;
+	case 2: write_word(physical_address(address), T(data), mem_mask); break;
+	case 4: write_dword(physical_address(address), T(data), mem_mask); break;
+	case 8: write_qword(physical_address(address), T(data), mem_mask); break;
 	}
 
 	return true;
 }
 
-bool r4000_base_device::fetch(u64 address, std::function<void(u32)> &&apply)
+bool r4000_base_device::fetch(u64 address, u32 &op)
 {
 	u64 const program_address = address;
 
@@ -3946,7 +4095,7 @@ bool r4000_base_device::fetch(u64 address, std::function<void(u32)> &&apply)
 		return false;
 	}
 
-	translate_result const t = translate(TR_FETCH, false, address);
+	translate_result const t = page_translate(TR_FETCH, address);
 
 	// address error
 	if (t == ERROR)
@@ -3964,16 +4113,17 @@ bool r4000_base_device::fetch(u64 address, std::function<void(u32)> &&apply)
 	{
 		if (t == UNCACHED)
 		{
-			const u32 insn = read_dword(address);
+			const u32 insn = read_dword(physical_address(address));
 
 			if (m_bus_error)
 			{
 				m_bus_error = false;
 				cpu_exception(EXCEPTION_IBE);
+				return false;
 			}
 			else
 			{
-				apply(insn);
+				op = insn;
 			}
 
 			return true;
@@ -4003,20 +4153,21 @@ bool r4000_base_device::fetch(u64 address, std::function<void(u32)> &&apply)
 			m_icache_hits++;
 
 		// apply the result
-		apply(m_icache_data[cache_address >> 2]);
+		op = m_icache_data[cache_address >> 2];
 	}
 	else
 	{
-		const u32 insn = read_dword(address);
+		const u32 insn = read_dword(physical_address(address));
 
 		if (m_bus_error)
 		{
 			m_bus_error = false;
 			cpu_exception(EXCEPTION_IBE);
+			return false;
 		}
 		else
 		{
-			apply(insn);
+			op = insn;
 		}
 	}
 
@@ -4145,4 +4296,210 @@ void r4000_base_device::configure_scache()
 	}
 	else
 		m_cp0[CP0_Config] |= CONFIG_SC;
+}
+
+r10000_device::r10000_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock, u32 prid, u32 scache_size)
+	: r5000_device(mconfig, R10000, tag, owner, clock, prid, 0x0900, 6, 10, 35, 67)
+	, m_cache{}
+	, m_perf_control{}
+	, m_perf_count{}
+{
+	m_tlb_size = 64;
+	m_va_mask = 0x0000'0fff'ffff'ffff;
+	m_pa_mask = 0x0000'00ff'ffff'ffff;
+
+	// 32KiB two-way primary caches with 64/32 byte lines, 128 byte secondary line,
+	// four outstanding misses, secondary clock 1:1, system interface 1:2
+	m_cp0[CP0_Config] = (3 << 29) | (3 << 26) | (1 << 19) | R10K_CONFIG_BE | R10K_CONFIG_SB | (3 << 9) | R10K_CONFIG_PM
+		| (((std::bit_width(scache_size) - 20) << 16) & R10K_CONFIG_SS);
+
+	m_cache[0].size = 0x8000;
+	m_cache[0].line_shift = 6;
+	m_cache[1].size = 0x8000;
+	m_cache[1].line_shift = 5;
+	m_cache[2].size = scache_size;
+	m_cache[2].line_shift = 7;
+}
+
+void r10000_device::device_start()
+{
+	r5000_device::device_start();
+
+	for (cache_array &cache : m_cache)
+	{
+		cache.tag = make_unique_clear<u64[]>(cache.size >> cache.line_shift);
+		cache.data = make_unique_clear<u64[]>(cache.size >> 3);
+		cache.ecc = make_unique_clear<u16[]>(cache.size >> 3);
+
+		unsigned const index = &cache - &m_cache[0];
+		save_pointer(NAME(cache.tag), cache.size >> cache.line_shift, index);
+		save_pointer(NAME(cache.data), cache.size >> 3, index);
+		save_pointer(NAME(cache.ecc), cache.size >> 3, index);
+	}
+
+	save_item(NAME(m_perf_control));
+	save_item(NAME(m_perf_count));
+}
+
+void r10000_device::device_reset()
+{
+	r5000_device::device_reset();
+
+	std::fill(std::begin(m_perf_control), std::end(m_perf_control), 0);
+}
+
+void r10000_device::execute_set_input(int inputnum, int state)
+{
+	if (inputnum == INPUT_LINE_NMI)
+	{
+		if (state)
+		{
+			m_cp0[CP0_ErrorEPC] = ((m_branch_state & STATE) == BRANCH) ? m_pc - 4 : m_pc;
+			SR |= SR_BEV | SR_ERL | SR_NMI | SR_SR;
+			m_branch_state = NONE;
+			m_pc = s64(s32(0xbfc00000));
+		}
+	}
+	else
+		r5000_device::execute_set_input(inputnum, state);
+}
+
+/*
+ * The virtual address supplies the index, and the least significant bit the
+ * way. Tags are stored as written using the TagHi/TagLo register layout.
+ */
+void r10000_device::cp0_cache(u32 const op)
+{
+	if ((SR & SR_KSU) && !(SR & SR_CU0) && !(SR & (SR_EXL | SR_ERL)))
+	{
+		cpu_exception(EXCEPTION_CP0);
+		return;
+	}
+
+	unsigned const select = (op >> 16) & 3;
+	unsigned const function = (op >> 18) & 7;
+
+	if (select == 2)
+		return;
+
+	cache_array &cache = m_cache[(select == 3) ? 2 : select];
+
+	u64 const address = ADDR(m_r[RSREG], s16(op));
+	unsigned const way_size = cache.size >> 1;
+	unsigned const offset = (address & (way_size - 1)) | (BIT(address, 0) ? way_size : 0);
+	unsigned const line = offset >> cache.line_shift;
+
+	switch (function)
+	{
+	case 0: // index invalidate, index writeback invalidate
+		if (select == 0)
+			cache.tag[line] &= ~u64(0x40);
+		else if (select == 1)
+			cache.tag[line] &= ~u64(0xc0);
+		else
+			cache.tag[line] &= ~u64(0xc00);
+		break;
+	case 1: // index load tag
+		m_cp0[CP0_TagLo] = u32(cache.tag[line]);
+		m_cp0[CP0_TagHi] = cache.tag[line] >> 32;
+		break;
+	case 2: // index store tag
+		cache.tag[line] = u32(m_cp0[CP0_TagLo]) | (u64(u32(m_cp0[CP0_TagHi])) << 32);
+		break;
+	case 6: // index load data
+		if (select == 1)
+		{
+			// single word
+			m_cp0[CP0_TagLo] = u32(cache.data[offset >> 3] >> (BIT(address, 2) ? 0 : 32));
+			m_cp0[CP0_ECC] = (cache.ecc[offset >> 3] >> (BIT(address, 2) ? 0 : 4)) & 0xf;
+		}
+		else if (select == 0)
+		{
+			// 36-bit predecoded instruction
+			m_cp0[CP0_TagLo] = u32(cache.data[offset >> 3] >> (BIT(address, 2) ? 0 : 32));
+			m_cp0[CP0_TagHi] = (cache.ecc[offset >> 3] >> (BIT(address, 2) ? 0 : 8)) & 0xf;
+			m_cp0[CP0_ECC] = (cache.ecc[offset >> 3] >> (BIT(address, 2) ? 4 : 12)) & 0x1;
+		}
+		else
+		{
+			m_cp0[CP0_TagHi] = cache.data[offset >> 3] >> 32;
+			m_cp0[CP0_TagLo] = u32(cache.data[offset >> 3]);
+			m_cp0[CP0_ECC] = cache.ecc[(offset >> 3) & ~1];
+		}
+		break;
+	case 7: // index store data
+		if (select == 1)
+		{
+			unsigned const shift = BIT(address, 2) ? 0 : 32;
+			cache.data[offset >> 3] = (cache.data[offset >> 3] & ~(u64(0xffff'ffff) << shift)) | (u64(u32(m_cp0[CP0_TagLo])) << shift);
+			unsigned const ecc_shift = BIT(address, 2) ? 0 : 4;
+			cache.ecc[offset >> 3] = (cache.ecc[offset >> 3] & ~(0xf << ecc_shift)) | ((m_cp0[CP0_ECC] & 0xf) << ecc_shift);
+		}
+		else if (select == 0)
+		{
+			unsigned const shift = BIT(address, 2) ? 0 : 32;
+			cache.data[offset >> 3] = (cache.data[offset >> 3] & ~(u64(0xffff'ffff) << shift)) | (u64(u32(m_cp0[CP0_TagLo])) << shift);
+			unsigned const ecc_shift = BIT(address, 2) ? 0 : 8;
+			cache.ecc[offset >> 3] = (cache.ecc[offset >> 3] & ~(0x1f << ecc_shift))
+				| (((m_cp0[CP0_TagHi] & 0xf) | ((m_cp0[CP0_ECC] & 1) << 4)) << ecc_shift);
+		}
+		else
+		{
+			cache.data[offset >> 3] = (u64(u32(m_cp0[CP0_TagHi])) << 32) | u32(m_cp0[CP0_TagLo]);
+			cache.ecc[(offset >> 3) & ~1] = m_cp0[CP0_ECC] & 0x3ff;
+		}
+		break;
+
+	default:
+		// hit operations have nothing to do because no live data is cached
+		break;
+	}
+}
+
+u64 r10000_device::cp0_get(unsigned const reg)
+{
+	switch (reg)
+	{
+	case CP0_WatchHi:
+		return m_cp0[reg] & 0xff;
+	default:
+		return r5000_device::cp0_get(reg);
+	}
+}
+
+void r10000_device::cp0_set(unsigned const reg, u64 const data)
+{
+	switch (reg)
+	{
+	case CP0_Config:
+		m_cp0[CP0_Config] = (m_cp0[CP0_Config] & ~R10K_CONFIG_K0) | (data & R10K_CONFIG_K0);
+		break;
+	case CP0_FrameMask:
+		// masks the 16 most significant bits of the page frame number when tlb entries are written
+		m_cp0[CP0_FrameMask] = data & 0xffff;
+		m_frame_mask = m_cp0[CP0_FrameMask] << 18;
+		break;
+	case CP0_BrDiag:
+		m_cp0[CP0_BrDiag] = data;
+		break;
+	case CP0_ECC:
+		m_cp0[CP0_ECC] = data & 0x3ff;
+		break;
+	default:
+		r5000_device::cp0_set(reg, data);
+		break;
+	}
+}
+
+// MTPS/MFPS access the performance counter event specifiers, and MTPC/MFPC the counters
+void r10000_device::cp0_pc(u32 const op, bool const store)
+{
+	unsigned const counter = (op >> 1) & 1;
+	u32 &reg = (op & 1) ? m_perf_count[counter] : m_perf_control[counter];
+
+	// TODO: events are not counted
+	if (store)
+		reg = m_r[RTREG];
+	else
+		m_r[RTREG] = s32(reg);
 }

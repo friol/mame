@@ -17,6 +17,9 @@ public:
 
 	bool is_ready();
 
+	// true while reads return the contents of the array
+	bool is_read_array() const;
+
 protected:
 	// construction/destruction
 	intelfsh_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, uint8_t bits, uint32_t size, uint8_t maker_id, uint16_t device_id);
@@ -468,6 +471,12 @@ public:
 	sharp_lh28f016s_16bit_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
 };
 
+class sharp_lh28f016su_16bit_device : public intelfsh16_device
+{
+public:
+	sharp_lh28f016su_16bit_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
+};
+
 class macronix_29f1610mc_16bit_device : public intelfsh16_device
 {
 public:
@@ -486,6 +495,7 @@ public:
 DECLARE_DEVICE_TYPE(INTEL_28F016S5,          intel_28f016s5_device)
 DECLARE_DEVICE_TYPE(SHARP_LH28F016S,         sharp_lh28f016s_device)
 DECLARE_DEVICE_TYPE(SHARP_LH28F016S_16BIT,   sharp_lh28f016s_16bit_device)
+DECLARE_DEVICE_TYPE(SHARP_LH28F016SU_16BIT,  sharp_lh28f016su_16bit_device)
 DECLARE_DEVICE_TYPE(ATMEL_29C010,            atmel_29c010_device)
 DECLARE_DEVICE_TYPE(ATMEL_29C020,            atmel_29c020_device)
 DECLARE_DEVICE_TYPE(AMD_29F010,              amd_29f010_device)

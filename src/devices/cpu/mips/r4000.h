@@ -10,6 +10,7 @@ DECLARE_DEVICE_TYPE(R4000, r4000_device)
 DECLARE_DEVICE_TYPE(R4400, r4400_device)
 DECLARE_DEVICE_TYPE(R4600, r4600_device)
 DECLARE_DEVICE_TYPE(R5000, r5000_device)
+DECLARE_DEVICE_TYPE(R10000, r10000_device)
 
 class r4000_base_device : public cpu_device
 {
@@ -44,6 +45,14 @@ public:
 	}
 
 	void bus_error() { m_bus_error = true; }
+
+	// fold physical addresses from the given start upwards into the 32-bit program space
+	using remap_delegate = device_delegate<offs_t (u64 address)>;
+	template <typename... T> void set_physical_remap(u64 start, T &&... args)
+	{
+		m_remap_start = start;
+		m_remap_cb.set(std::forward<T>(args)...);
+	}
 
 protected:
 	enum cache_size
@@ -167,10 +176,10 @@ protected:
 		EH_ASID    = 0x0000'0000'0000'00ff, // address space id
 		EH_G       = 0x0000'0000'0000'1000, // global (tlb only)
 		EH_VPN2_32 = 0x0000'0000'ffff'e000, // virtual page number (32-bit mode)
-		EH_VPN2_64 = 0x0000'00ff'ffff'e000, // virtual page number (64-bit mode)
+		EH_VPN2_64 = 0x0000'0fff'ffff'e000, // virtual page number (64-bit mode, qualified by the virtual address size)
 		EH_R       = 0xc000'0000'0000'0000, // region (64-bit mode)
 
-		EH_WM      = 0xc000'00ff'ffff'e0ff, // write mask
+		EH_WM      = 0xc000'0fff'ffff'e0ff, // write mask (qualified by the virtual address size)
 	};
 	enum cp0_tlb_el : u64
 	{
@@ -178,9 +187,7 @@ protected:
 		EL_V   = 0x0000'0000'0000'0002, // valid
 		EL_D   = 0x0000'0000'0000'0004, // dirty
 		EL_C   = 0x0000'0000'0000'0038, // coherency
-		EL_PFN = 0x0000'0000'3fff'ffc0, // page frame number
-
-		EL_WM  = 0x0000'0000'3fff'fffe, // write mask
+		EL_PFN = 0x0000'0003'ffff'ffc0, // page frame number (qualified by the physical address size)
 	};
 	enum cp0_tlb_el_c : u64
 	{
@@ -198,13 +205,6 @@ protected:
 	{
 		CONTEXT_PTEBASE = 0xffff'ffff'ff80'0000,
 		CONTEXT_BADVPN2 = 0x0000'0000'007f'fff0,
-	};
-
-	enum cp0_xcontext_mask : u64
-	{
-		XCONTEXT_PTEBASE = 0xffff'fffe'0000'0000, // page table entry base
-		XCONTEXT_R       = 0x0000'0001'8000'0000, // region
-		XCONTEXT_BADVPN2 = 0x0000'0000'7fff'fff0, // bad virtual page number / 2
 	};
 
 	enum cp0_pagemask_mask : u32
@@ -316,6 +316,7 @@ protected:
 	virtual void device_start() override ATTR_COLD;
 	virtual void device_reset() override ATTR_COLD;
 	virtual void device_stop() override ATTR_COLD;
+	virtual void device_post_load() override { page_flush(); }
 
 	// device_memory_interface overrides
 	virtual space_config_vector memory_space_config() const override;
@@ -346,10 +347,11 @@ protected:
 	void cpu_sdr(u32 const op);
 
 	// cp0 implementation
-	void cp0_cache(u32 const op);
+	virtual void cp0_cache(u32 const op);
 	void cp0_execute(u32 const op);
-	u64 cp0_get(unsigned const reg);
-	void cp0_set(unsigned const reg, u64 const data);
+	virtual u64 cp0_get(unsigned const reg);
+	virtual void cp0_set(unsigned const reg, u64 const data);
+	virtual void cp0_pc(u32 const op, bool const store) { }
 	void cp0_tlbr();
 	void cp0_tlbwi(u8 const index);
 	void cp0_tlbwr();
@@ -359,6 +361,8 @@ protected:
 	TIMER_CALLBACK_MEMBER(cp0_timer_callback);
 	void cp0_update_timer(bool start = false);
 	bool cp0_64() const;
+	u64 vpn2_mask_64() const { return EH_VPN2_64 & m_va_mask; }
+	u64 pfn_mask() const { return (m_pa_mask >> 6) & EL_PFN; }
 
 	// cp1 implementation
 	void cp1_unimplemented();
@@ -377,11 +381,44 @@ protected:
 	translate_result translate(int intention, bool debug, u64 &address);
 	void address_error(int intention, u64 const address);
 
+	// Recent translations, with a host pointer if the page is ordinary memory.
+	// The tag holds the virtual page number and everything in the status
+	// register that affects translation; all other changes flush the entries.
+	// Memory banks are not supported, as they change without notification.
+	struct page_entry
+	{
+		u64 tag;  // virtual page number, mode and valid bits
+		u64 base; // physical address
+		u8 *ptr;  // host memory, or nullptr
+		translate_result result;
+	};
+	static constexpr unsigned PAGE_ENTRIES = 512;
+	static constexpr u64 PAGE_VALID = 0x800;
+
+	u64 page_mode() const { return ((m_cp0[CP0_Status] & 0xfe) << 3) | PAGE_VALID; }
+	page_entry const &page_lookup(int intention, u64 const address) const { return m_page[intention][(address >> 12) % PAGE_ENTRIES]; }
+	translate_result page_translate(int intention, u64 &address);
+	void page_flush();
+	void page_flush(u64 const address, u64 const length);
+
+	// main memory holds 64-bit words in host order
+	template <typename T> T *host_address(u8 *ptr, u64 const address) const
+	{
+		return reinterpret_cast<T *>(ptr + ((address & 0xfff & ~u64(sizeof(T) - 1)) ^ (m_page_swizzle & (8 - sizeof(T)))));
+	}
+
+	// MAME address spaces are limited to 32 bits, so systems using more than
+	// that supply a function to fold the upper physical addresses
+	offs_t physical_address(u64 const address) const
+	{
+		return (address < m_remap_start) ? offs_t(address) : m_remap_cb(address);
+	}
+
 	template <typename T> void accessors(T &m);
 	template <typename T, bool Aligned = true, typename U> std::enable_if_t<std::is_convertible<U, std::function<void(T)>>::value, bool> load(u64 program_address, U &&apply);
 	template <typename T, typename U> std::enable_if_t<std::is_convertible<U, std::function<void(u64, T)>>::value, bool> load_linked(u64 program_address, U &&apply);
 	template <typename T, bool Aligned = true, typename U> std::enable_if_t<std::is_convertible<U, T>::value, bool> store(u64 program_address, U data, T mem_mask = ~T(0));
-	bool fetch(u64 address, std::function<void(u32)> &&apply);
+	bool fetch(u64 program_address, u32 &op);
 
 	// debugging helpers
 	std::string debug_string(u64 string_pointer, unsigned limit = 0);
@@ -435,12 +472,18 @@ protected:
 
 	// cp0 state
 	u64 m_cp0[32];
+	unsigned m_tlb_size; // number of implemented tlb entries
+	u64 m_va_mask;       // implemented virtual address bits per region
+	u64 m_pa_mask;       // implemented physical address bits
+	u64 m_remap_start;   // first folded physical address
+	remap_delegate m_remap_cb;
 	u64 m_cp0_timer_zero;
 	u64 m_cp0_random_zero;   // Random counter origin; restarted by a Wired write
 	emu_timer *m_cp0_timer;
 	bool m_hard_reset;
 	bool m_ll_active;
 	bool m_bus_error;
+	u64 m_frame_mask; // page frame number bits ignored by tlb writes
 	bool m_timer_interrupt_disabled;
 	struct tlb_entry
 	{
@@ -450,8 +493,12 @@ protected:
 
 		unsigned low_bit;
 	}
-	m_tlb[48];
-	unsigned m_tlb_mru[3][48];
+	m_tlb[64];
+	unsigned m_tlb_mru[3][64];
+
+	page_entry m_page[3][PAGE_ENTRIES];
+	unsigned m_page_swizzle;
+	util::notifier_subscription m_page_notifier;
 
 	// cp1 state
 	u64 m_f[32]; // floating point registers
@@ -547,12 +594,87 @@ public:
 	{
 	}
 
-private:
+protected:
+	r5000_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, u32 clock, u32 prid, u32 fcr, unsigned m32, unsigned m64, unsigned d32, unsigned d64)
+		: r4000_base_device(mconfig, type, tag, owner, clock, prid, fcr, CACHE_32K, CACHE_32K, m32, m64, d32, d64, false)
+	{
+	}
+
 	virtual void handle_reserved_instruction(u32 const op) override;
 	virtual void cp1_execute(u32 const op) override;
 	virtual void cp1x_execute(u32 const op) override;
 
+private:
+
 	static u32 const s_fcc_masks[8];
 	static u32 const s_fcc_shifts[8];
 };
+
+/*
+ * MIPS R10000: this only models the programmer visible differences to the
+ * earlier parts. Execution is strictly sequential, and the caches are storage
+ * accessible with the index operations but never hold live data.
+ */
+class r10000_device : public r5000_device
+{
+public:
+	// clock is the pipeline clock, secondary cache size must be a power of two, from 512KiB to 16MiB
+	r10000_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock, u32 prid = 0x0927, u32 scache_size = 0x100000);
+
+protected:
+	static constexpr int CP0_FrameMask  = 21;
+	static constexpr int CP0_BrDiag     = 22;
+	static constexpr int CP0_PC         = 25;
+
+	enum r10000_config_mask : u32
+	{
+		R10K_CONFIG_K0 = 0x00000007, // kseg0 cache coherency
+		R10K_CONFIG_DN = 0x00000018, // device number
+		R10K_CONFIG_CT = 0x00000020, // coherent request target
+		R10K_CONFIG_PE = 0x00000040, // prefetch enable
+		R10K_CONFIG_PM = 0x00000180, // outstanding misses
+		R10K_CONFIG_EC = 0x00001e00, // system interface clock ratio
+		R10K_CONFIG_SB = 0x00002000, // secondary cache block size
+		R10K_CONFIG_SK = 0x00004000, // secondary cache correction
+		R10K_CONFIG_BE = 0x00008000, // big endian
+		R10K_CONFIG_SS = 0x00070000, // secondary cache size
+		R10K_CONFIG_SC = 0x00380000, // secondary cache clock ratio
+		R10K_CONFIG_DC = 0x1c000000, // primary data cache size
+		R10K_CONFIG_IC = 0xe0000000, // primary instruction cache size
+	};
+
+	enum r10000_sr_mask : u32
+	{
+		SR_NMI = 0x00080000, // non-maskable interrupt
+	};
+
+	virtual void device_start() override ATTR_COLD;
+	virtual void device_reset() override ATTR_COLD;
+
+	virtual u64 execute_clocks_to_cycles(u64 clocks) const noexcept override { return clocks; }
+	virtual u64 execute_cycles_to_clocks(u64 cycles) const noexcept override { return cycles; }
+	virtual bool execute_input_edge_triggered(int inputnum) const noexcept override { return inputnum == INPUT_LINE_NMI; }
+	virtual void execute_set_input(int inputnum, int state) override;
+
+	virtual void cp0_cache(u32 const op) override;
+	virtual u64 cp0_get(unsigned const reg) override;
+	virtual void cp0_set(unsigned const reg, u64 const data) override;
+	virtual void cp0_pc(u32 const op, bool const store) override;
+
+private:
+	struct cache_array
+	{
+		unsigned size;       // total size in bytes
+		unsigned line_shift; // log2 of the line size
+
+		std::unique_ptr<u64[]> tag;
+		std::unique_ptr<u64[]> data;
+		std::unique_ptr<u16[]> ecc;
+	};
+
+	cache_array m_cache[3]; // instruction, data, secondary
+	u32 m_perf_control[2];
+	u32 m_perf_count[2];
+};
+
 #endif // MAME_CPU_MIPS_R4000_H

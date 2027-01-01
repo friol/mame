@@ -102,6 +102,7 @@ enum
 DEFINE_DEVICE_TYPE(INTEL_28F016S5,           intel_28f016s5_device,           "intel_28f016s5",           "Intel 28F016S5 Flash")
 DEFINE_DEVICE_TYPE(SHARP_LH28F016S,          sharp_lh28f016s_device,          "sharp_lh28f016s",          "Sharp LH28F016S Flash")
 DEFINE_DEVICE_TYPE(SHARP_LH28F016S_16BIT,    sharp_lh28f016s_16bit_device,    "sharp_lh28f016s_16bit",    "Sharp LH28F016S Flash (16-bit)")
+DEFINE_DEVICE_TYPE(SHARP_LH28F016SU_16BIT,   sharp_lh28f016su_16bit_device,   "sharp_lh28f016su_16bit",   "Sharp LH28F016SU Flash (16-bit)")
 DEFINE_DEVICE_TYPE(ATMEL_29C010,             atmel_29c010_device,             "atmel_29c010",             "Atmel 29C010 Flash")
 DEFINE_DEVICE_TYPE(ATMEL_29C020,             atmel_29c020_device,             "atmel_29c020",             "Atmel 29C020 Flash")
 DEFINE_DEVICE_TYPE(AMD_29F010,               amd_29f010_device,               "amd_29f010",               "AMD 29F010 Flash")
@@ -255,6 +256,9 @@ sharp_lh28f016s_device::sharp_lh28f016s_device(const machine_config &mconfig, co
 
 sharp_lh28f016s_16bit_device::sharp_lh28f016s_16bit_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: intelfsh16_device(mconfig, SHARP_LH28F016S_16BIT, tag, owner, clock, 0x200000, MFG_INTEL, 0xaa) { m_has_reset_pin = true; }
+
+sharp_lh28f016su_16bit_device::sharp_lh28f016su_16bit_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
+	: intelfsh16_device(mconfig, SHARP_LH28F016SU_16BIT, tag, owner, clock, 0x200000, MFG_SHARP, 0x66a8) { m_has_reset_pin = true; }
 
 atmel_29c010_device::atmel_29c010_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
 	: intelfsh8_device(mconfig, ATMEL_29C010, tag, owner, clock, 0x20000, MFG_ATMEL, 0xd5) { m_page_size = 0x80; m_page_timeout_usec = 150; }
@@ -485,6 +489,11 @@ void intelfsh_device::device_reset()
 //  is_ready - emulates the *Busy/Ready pin on some
 //             flash devices.
 //-------------------------------------------------
+
+bool intelfsh_device::is_read_array() const
+{
+	return m_flash_mode == FM_NORMAL;
+}
 
 bool intelfsh_device::is_ready()
 {
