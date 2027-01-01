@@ -15,22 +15,25 @@
     - graphics in one or more XIO slots (Impact or Odyssey family)
 
     Usage
-    - The PROM prints on serial port 1 (IOC3 port A) at 9600 baud, 8N1 when
-      there are no graphics. The System Maintenance Menu appears after about
-      15 seconds of emulated time, or 35 without a system disk; choose 5
-      for the Command Monitor.
-    - IRIX 6.4 can be installed from CD-ROM (external SCSI ID 4) with menu
-      option 2. The system disk must already have an SGI volume header.
+    - With a graphics board (the default) the PROM and IRIX use the screen,
+      and the PS/2 keyboard and mouse.
+    - Without one (-xio12 "") or without a keyboard (-pci:02.0:ps2_kbd "")
+      the PROM uses serial port 1 (IOC3 port A) at 9600 baud, 8N1; connect a
+      terminal to it with -pci:02.0:porta terminal
+    - IRIX 6.4 can be installed from CD-ROM (external SCSI ID 4) with the
+      second option of the System Maintenance Menu. The system disk must
+      already have an SGI volume header.
 
     Sources:
     - OCTANE Workstation Owner's Guide, 007-3435-003
     - Linux and OpenBSD source code, and IP30 PROM
 
     TODO:
-    - audio and graphics
+    - audio
+    - 3D graphics, see impact.cpp
     - second processor
     - parallel port and power button
-    - PS/2 keyboard and mouse, and ethernet traffic are untested
+    - ethernet traffic is untested
 
 **********************************************************************/
 
@@ -38,10 +41,12 @@
 
 #include "bridge.h"
 #include "heart.h"
+#include "impact.h"
 #include "ioc3.h"
 #include "isp1040.h"
 #include "sgi_nic.h"
 #include "xbow.h"
+#include "xtalk.h"
 
 #include "bus/nscsi/cd.h"
 #include "bus/nscsi/devices.h"
@@ -69,6 +74,7 @@ public:
 		, m_heart(*this, "heart")
 		, m_xbow(*this, "xbow")
 		, m_bridge(*this, "bridge")
+		, m_xio(*this, "xio%u", 9U)
 		, m_scsi(*this, "pci:0%u.0", 0U)
 		, m_ioc3(*this, "pci:02.0")
 		, m_rtc(*this, "rtc")
@@ -105,6 +111,7 @@ private:
 	required_device<sgi_heart_device> m_heart;
 	required_device<sgi_xbow_device> m_xbow;
 	required_device<sgi_bridge_device> m_bridge;
+	required_device_array<sgi_xtalk_slot_device, 4> m_xio;
 	required_device_array<isp1040_device, 2> m_scsi;
 	required_device<sgi_ioc3_device> m_ioc3;
 	required_device<ds1687_device> m_rtc;
@@ -120,11 +127,18 @@ void octane_state::machine_start()
 {
 	m_prom = std::make_unique<u64[]>(PROM_SIZE / 8);
 
+	for (unsigned i = 0; i < 4; i++)
+		m_xio[i]->install(m_maincpu->space(AS_PROGRAM), 0x1900'0000 + (i << 24));
+
 	save_item(NAME(m_prom_shadowed));
 }
 
 void octane_state::machine_reset()
 {
+	for (unsigned i = 0; i < 4; i++)
+		if (m_xio[i]->present())
+			m_xbow->set_present(9 + i);
+
 	prom_shadow(m_flash[0]->is_read_array());
 }
 
@@ -246,6 +260,11 @@ INPUT_PORTS_START(octane)
 	PORT_BIT(0x04, IP_ACTIVE_HIGH, IPT_OTHER) PORT_NAME("NMI Button") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(octane_state::nmi_button), 0)
 INPUT_PORTS_END
 
+static void xio_cards(device_slot_interface &device)
+{
+	device.option_add("si", SGI_IMPACT_SI);
+}
+
 void octane_state::octane(machine_config &config)
 {
 	R10000(config, m_maincpu, 195'000'000);
@@ -279,6 +298,13 @@ void octane_state::octane(machine_config &config)
 	SGI_XBOW(config, m_xbow);
 	m_xbow->set_present(8);
 	m_xbow->set_present(15);
+
+	for (unsigned i = 0; i < 4; i++)
+	{
+		SGI_XTALK_SLOT(config, m_xio[i], xio_cards, (i == 3) ? "si" : nullptr);
+		m_xio[i]->out_set_isr_cb().set([this] (u8 data) { m_heart->set_isr(data); });
+		m_xio[i]->out_clr_isr_cb().set([this] (u8 data) { m_heart->clear_isr(data); });
+	}
 
 	pci_root_device &pci(PCI_ROOT(config, "pci"));
 	pci.set_hostless();
@@ -317,7 +343,6 @@ void octane_state::octane(machine_config &config)
 
 	SGI_IOC3(config, m_ioc3, 66'000'000, m_bridge, 2);
 	m_ioc3->set_nic_tag(ioc3_nic);
-	m_ioc3->subdevice<rs232_port_device>("porta")->set_default_option("terminal");
 	m_ioc3->out_enet_int_cb().set(m_bridge, FUNC(sgi_bridge_device::int_w<2>));
 	m_ioc3->out_sio_int_cb().set(m_bridge, FUNC(sgi_bridge_device::int_w<4>));
 	m_ioc3->out_gpio_cb<0>().set([this] (int state) { m_led[0] = state; });
